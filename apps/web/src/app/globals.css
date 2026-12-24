@@ -9,6 +9,10 @@
 html[data-theme="dark"] {
   color-scheme: dark;
 
+  --font-inter: "Inter";
+  --font-jakarta: "Plus Jakarta Sans";
+  --font-jetbrains: "JetBrains Mono";
+
   --bg-canvas: #050814;
   --bg-canvas-elevated: #0b1126;
 
