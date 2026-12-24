@@ -10,6 +10,12 @@ import {
 } from "@nodus/shared-types";
 import type { Redis } from "ioredis";
 import { AppError } from "../../lib/errors.js";
+import {
+  CACHE_TTL,
+  CacheKeys,
+  invalidateConversationForUsers,
+  RedisCache,
+} from "../../lib/cache.js";
 import { sendSuccess } from "../../lib/http.js";
 import { createRateLimiter } from "../../middleware/rateLimit.js";
 import { validate } from "../../middleware/validate.js";
@@ -25,7 +31,8 @@ export function createConversationsRouter(
   messagingStore: MessagingStore,
   redis: Redis | null,
   authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
-  getRealtime: () => RealtimeHub | null
+  getRealtime: () => RealtimeHub | null,
+  cache: RedisCache = new RedisCache(redis)
 ) {
   const router = Router();
   const sendLimit = createRateLimiter({
@@ -43,7 +50,11 @@ export function createConversationsRouter(
     async (req, res, next) => {
       try {
         const filter = (req.query.filter as "all" | "unread" | "archived") ?? "all";
-        const conversations = await messagingStore.listConversations(req.auth!.userId, filter);
+        const conversations = await cache.getOrSet(
+          CacheKeys.conversationsList(req.auth!.userId, filter),
+          CACHE_TTL.conversationsList,
+          () => messagingStore.listConversations(req.auth!.userId, filter)
+        );
         const hub = getRealtime();
         const enriched = conversations.map((c) =>
           c.peer
@@ -76,6 +87,10 @@ export function createConversationsRouter(
           req.auth!.userId,
           req.body.peerUserId
         );
+        await invalidateConversationForUsers(cache, conversation.id, [
+          req.auth!.userId,
+          req.body.peerUserId,
+        ]);
         const hub = getRealtime();
         if (conversation.peer) {
           conversation.peer.isOnline = hub?.presence.isOnline(conversation.peer.id) ?? false;
@@ -93,21 +108,29 @@ export function createConversationsRouter(
     validate({ params: IdParams }),
     async (req, res, next) => {
       try {
-        const conversation = await messagingStore.getConversationForUser(
-          String(req.params.id),
-          req.auth!.userId
+        const conversationId = String(req.params.id);
+        const conversation = await cache.getOrSet(
+          CacheKeys.conversationDetail(req.auth!.userId, conversationId),
+          CACHE_TTL.conversationDetail,
+          () => messagingStore.getConversationForUser(conversationId, req.auth!.userId)
         );
         if (!conversation) {
           throw new AppError(404, "NOT_FOUND", "Conversation not found.");
         }
         const hub = getRealtime();
-        if (conversation.peer) {
-          conversation.peer.isOnline =
-            !conversation.peer.isBlockedByMe &&
-            !conversation.peer.hasBlockedMe &&
-            (hub?.presence.isOnline(conversation.peer.id) ?? false);
-        }
-        sendSuccess(res, { conversation });
+        const enriched = conversation.peer
+          ? {
+              ...conversation,
+              peer: {
+                ...conversation.peer,
+                isOnline:
+                  !conversation.peer.isBlockedByMe &&
+                  !conversation.peer.hasBlockedMe &&
+                  (hub?.presence.isOnline(conversation.peer.id) ?? false),
+              },
+            }
+          : conversation;
+        sendSuccess(res, { conversation: enriched });
       } catch (err) {
         next(err);
       }
@@ -125,6 +148,7 @@ export function createConversationsRouter(
           req.auth!.userId,
           req.body
         );
+        await invalidateConversationForUsers(cache, String(req.params.id), [req.auth!.userId]);
         sendSuccess(res, { conversation });
       } catch (err) {
         next(err);
@@ -143,6 +167,12 @@ export function createConversationsRouter(
           req.auth!.userId,
           req.auth!.deviceId ?? null,
           req.body.lastReadMessageId
+        );
+        await invalidateConversationForUsers(
+          cache,
+          String(req.params.id),
+          [req.auth!.userId, ...result.notifyUserIds],
+          { includeMessages: result.updatedMessageIds.length > 0 }
         );
         if (!result.suppressedByPrivacy && result.updatedMessageIds.length > 0) {
           getRealtime()?.emitToUsers(result.notifyUserIds, SOCKET_EVENTS.RECEIPT_UPDATE, {
@@ -174,6 +204,7 @@ export function createConversationsRouter(
           req.auth!.userId,
           { isMarkedUnread: true }
         );
+        await invalidateConversationForUsers(cache, String(req.params.id), [req.auth!.userId]);
         sendSuccess(res, { conversation });
       } catch (err) {
         next(err);
@@ -188,6 +219,11 @@ export function createConversationsRouter(
     async (req, res, next) => {
       try {
         await messagingStore.clearConversationHistory(String(req.params.id), req.auth!.userId);
+        await invalidateConversationForUsers(cache, String(req.params.id), [req.auth!.userId], {
+          includeMessages: true,
+          includePinned: true,
+          includeSearch: true,
+        });
         sendSuccess(res, { cleared: true });
       } catch (err) {
         next(err);
@@ -202,6 +238,7 @@ export function createConversationsRouter(
     async (req, res, next) => {
       try {
         await messagingStore.hideConversationForUser(String(req.params.id), req.auth!.userId);
+        await invalidateConversationForUsers(cache, String(req.params.id), [req.auth!.userId]);
         sendSuccess(res, { deleted: true });
       } catch (err) {
         next(err);
@@ -215,11 +252,13 @@ export function createConversationsRouter(
     validate({ params: IdParams, query: ListMessagesQuerySchema }),
     async (req, res, next) => {
       try {
-        const result = await messagingStore.listMessages(
-          String(req.params.id),
-          req.auth!.userId,
-          req.query.before as string | undefined,
-          Number(req.query.limit ?? 40)
+        const conversationId = String(req.params.id);
+        const before = req.query.before as string | undefined;
+        const limit = Number(req.query.limit ?? 40);
+        const result = await cache.getOrSet(
+          CacheKeys.conversationMessages(req.auth!.userId, conversationId, before, limit),
+          CACHE_TTL.conversationMessages,
+          () => messagingStore.listMessages(conversationId, req.auth!.userId, before, limit)
         );
         sendSuccess(res, { messages: result.messages }, 200, {
           cursor: result.nextCursor,
@@ -237,9 +276,11 @@ export function createConversationsRouter(
     validate({ params: IdParams }),
     async (req, res, next) => {
       try {
-        const messages = await messagingStore.listPinnedMessages(
-          String(req.params.id),
-          req.auth!.userId
+        const conversationId = String(req.params.id);
+        const messages = await cache.getOrSet(
+          CacheKeys.conversationPinned(req.auth!.userId, conversationId),
+          CACHE_TTL.conversationPinned,
+          () => messagingStore.listPinnedMessages(conversationId, req.auth!.userId)
         );
         sendSuccess(res, { messages });
       } catch (err) {
@@ -262,6 +303,12 @@ export function createConversationsRouter(
           req.body
         );
         if (!result.duplicate) {
+          await invalidateConversationForUsers(
+            cache,
+            String(req.params.id),
+            result.memberUserIds,
+            { includeMessages: true, includeSearch: true }
+          );
           getRealtime()?.emitToUsers(result.memberUserIds, SOCKET_EVENTS.MESSAGE_NEW, {
             message: result.message,
           });

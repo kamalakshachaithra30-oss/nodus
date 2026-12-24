@@ -2,6 +2,7 @@ import type { Server as HttpServer } from "node:http";
 import { Server, type Socket } from "socket.io";
 import { createAdapter } from "@socket.io/redis-adapter";
 import type { Redis } from "ioredis";
+import { CacheKeys, invalidateConversationForUsers, RedisCache } from "../lib/cache.js";
 import { z } from "zod";
 import {
   CALL_SOCKET_EVENTS,
@@ -109,6 +110,7 @@ export function attachSocketServer(deps: {
   const presence = createInProcessPresenceTracker();
   const msgRateBuckets = new Map<string, { count: number; resetAt: number }>();
   const signalRateBuckets = new Map<string, { count: number; resetAt: number }>();
+  const cache = new RedisCache(redis);
 
   const io = new Server(httpServer, {
     path: "/socket.io",
@@ -303,6 +305,10 @@ export function attachSocketServer(deps: {
           // Deliver to ALL devices of ALL members via private user:<id> rooms
           // so multi-device sync & inbox updates work even without joining conv room.
           if (!result.duplicate) {
+            await invalidateConversationForUsers(cache, conversationId, result.memberUserIds, {
+              includeMessages: true,
+              includeSearch: true,
+            });
             emitToUsers(result.memberUserIds, SOCKET_EVENTS.MESSAGE_NEW, {
               message: result.message,
             });
@@ -338,6 +344,12 @@ export function attachSocketServer(deps: {
       }
       try {
         const res = await messagingStore.editMessage(parsed.data.messageId, userId, parsed.data.body);
+        await invalidateConversationForUsers(
+          cache,
+          res.message.conversationId,
+          res.memberUserIds,
+          { includeMessages: true, includePinned: true, includeSearch: true }
+        );
         emitToUsers(res.memberUserIds, SOCKET_EVENTS.MESSAGE_UPDATED, { message: res.message });
         ack?.({ ok: true });
       } catch (err) {
@@ -353,6 +365,14 @@ export function attachSocketServer(deps: {
       }
       try {
         const res = await messagingStore.deleteMessage(parsed.data.messageId, userId, parsed.data.scope);
+        await Promise.all([
+          invalidateConversationForUsers(cache, res.conversationId, res.memberUserIds, {
+            includeMessages: true,
+            includePinned: true,
+            includeSearch: true,
+          }),
+          ...res.memberUserIds.map((uid) => cache.del(CacheKeys.bookmarks(uid))),
+        ]);
         emitToUsers(res.memberUserIds, SOCKET_EVENTS.MESSAGE_DELETED, {
           conversationId: res.conversationId,
           messageId: res.messageId,
@@ -398,6 +418,12 @@ export function attachSocketServer(deps: {
           userId,
           auth.deviceId ?? null,
           parsed.data.lastReadMessageId
+        );
+        await invalidateConversationForUsers(
+          cache,
+          parsed.data.conversationId,
+          [userId, ...res.notifyUserIds],
+          { includeMessages: res.updatedMessageIds.length > 0 }
         );
         if (!res.suppressedByPrivacy && res.updatedMessageIds.length > 0) {
           emitToUsers(res.notifyUserIds, SOCKET_EVENTS.RECEIPT_UPDATE, {

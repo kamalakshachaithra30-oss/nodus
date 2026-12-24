@@ -4,6 +4,7 @@ import helmet from "helmet";
 import type { Redis } from "ioredis";
 import { getAllowedOrigins, type AppEnv } from "./config/env.js";
 import type { Logger } from "./config/logger.js";
+import { RedisCache } from "./lib/cache.js";
 import {
   createAuthenticateMiddleware,
   createSupabaseTokenVerifier,
@@ -107,22 +108,24 @@ export function createApp(deps: AppDependencies) {
     return store.isAuthSessionRevoked(sessionId);
   });
 
+  const cache = new RedisCache(redis);
+
   app.use("/api/v1/health", createHealthRouter(store, redis));
-  app.use("/api/v1/auth", createAuthRouter(store, redis, authenticate));
-  app.use("/api/v1/profiles", createProfilesRouter(env, store, redis, authenticate));
-  app.use("/api/v1/settings", createSettingsRouter(store, authenticate));
-  app.use("/api/v1/devices", createDevicesRouter(store, authenticate));
+  app.use("/api/v1/auth", createAuthRouter(store, redis, authenticate, cache));
+  app.use("/api/v1/profiles", createProfilesRouter(env, store, redis, authenticate, cache));
+  app.use("/api/v1/settings", createSettingsRouter(store, authenticate, cache));
+  app.use("/api/v1/devices", createDevicesRouter(store, authenticate, cache));
 
   if (messagingStore) {
-    app.use("/api/v1/contacts", createContactsRouter(messagingStore, redis, authenticate, getRealtime));
-    app.use("/api/v1/blocks", createBlocksRouter(messagingStore, authenticate));
+    app.use("/api/v1/contacts", createContactsRouter(messagingStore, redis, authenticate, getRealtime, cache));
+    app.use("/api/v1/blocks", createBlocksRouter(messagingStore, authenticate, cache));
     app.use("/api/v1/reports", createReportsRouter(messagingStore, redis, authenticate));
     app.use(
       "/api/v1/conversations",
-      createConversationsRouter(messagingStore, redis, authenticate, getRealtime)
+      createConversationsRouter(messagingStore, redis, authenticate, getRealtime, cache)
     );
-    app.use("/api/v1/messages", createMessagesRouter(messagingStore, authenticate, getRealtime));
-    app.use("/api/v1/notifications", createNotificationsRouter(messagingStore, authenticate));
+    app.use("/api/v1/messages", createMessagesRouter(messagingStore, authenticate, getRealtime, cache));
+    app.use("/api/v1/notifications", createNotificationsRouter(messagingStore, authenticate, cache));
   }
 
   if (nearbyStore) {
@@ -134,8 +137,8 @@ export function createApp(deps: AppDependencies) {
   }
 
   if (groupsStore) {
-    app.use("/api/v1/groups", createGroupsRouter(groupsStore, authenticate, getRealtime));
-    app.use("/api/v1/communities", createCommunitiesRouter(groupsStore, authenticate));
+    app.use("/api/v1/groups", createGroupsRouter(groupsStore, authenticate, getRealtime, cache));
+    app.use("/api/v1/communities", createCommunitiesRouter(groupsStore, authenticate, cache));
   }
 
   if (callsStore) {

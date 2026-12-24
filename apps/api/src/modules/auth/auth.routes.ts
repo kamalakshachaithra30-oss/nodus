@@ -3,6 +3,7 @@ import { z } from "zod";
 import { BootstrapAuthSchema } from "@nodus/shared-types";
 import type { Redis } from "ioredis";
 import { AppError } from "../../lib/errors.js";
+import { CacheKeys, invalidateProfileCache, RedisCache } from "../../lib/cache.js";
 import { sendSuccess } from "../../lib/http.js";
 import { createRateLimiter } from "../../middleware/rateLimit.js";
 import { validate } from "../../middleware/validate.js";
@@ -16,7 +17,8 @@ const SessionIdParams = z.object({
 export function createAuthRouter(
   store: NodusStore,
   redis: Redis | null,
-  authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>
+  authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
+  cache: RedisCache = new RedisCache(redis)
 ) {
   const router = Router();
   const bootstrapLimit = createRateLimiter({
@@ -42,6 +44,13 @@ export function createAuthRouter(
           userAgent: req.header("user-agent") ?? null,
           input: req.body,
         });
+        await Promise.all([
+          invalidateProfileCache(cache, req.auth!.userId, [
+            result.profile?.username,
+            req.body.username,
+          ]),
+          cache.del(CacheKeys.devices(req.auth!.userId)),
+        ]);
         sendSuccess(res, result, 200);
       } catch (err) {
         next(err);
@@ -75,6 +84,7 @@ export function createAuthRouter(
         if (!revoked) {
           throw new AppError(404, "NOT_FOUND", "Session not found or already revoked.");
         }
+        await cache.del(CacheKeys.devices(req.auth!.userId));
         sendSuccess(res, { revoked: true, sessionId: req.params.sessionId });
       } catch (err) {
         next(err);
@@ -89,6 +99,7 @@ export function createAuthRouter(
         req.auth!.sessionId,
         req.auth!.deviceId
       );
+      await cache.del(CacheKeys.devices(req.auth!.userId));
       sendSuccess(res, { signedOut: true });
     } catch (err) {
       next(err);

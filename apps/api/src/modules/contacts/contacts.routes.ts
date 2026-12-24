@@ -6,6 +6,12 @@ import {
 } from "@nodus/shared-types";
 import type { Redis } from "ioredis";
 import { AppError } from "../../lib/errors.js";
+import {
+  CACHE_TTL,
+  CacheKeys,
+  invalidateContactsForUsers,
+  RedisCache,
+} from "../../lib/cache.js";
 import { sendSuccess } from "../../lib/http.js";
 import { createRateLimiter } from "../../middleware/rateLimit.js";
 import { validate } from "../../middleware/validate.js";
@@ -27,7 +33,8 @@ export function createContactsRouter(
   messagingStore: MessagingStore,
   redis: Redis | null,
   authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
-  getRealtime: () => RealtimeHub | null
+  getRealtime: () => RealtimeHub | null,
+  cache: RedisCache = new RedisCache(redis)
 ) {
   const router = Router();
   const discoverLimit = createRateLimiter({
@@ -45,10 +52,12 @@ export function createContactsRouter(
     validate({ query: DiscoverQuerySchema }),
     async (req, res, next) => {
       try {
-        const users = await messagingStore.discoverUsers(
-          req.auth!.userId,
-          String(req.query.q),
-          Number(req.query.limit ?? 20)
+        const q = String(req.query.q);
+        const limit = Number(req.query.limit ?? 20);
+        const users = await cache.getOrSet(
+          CacheKeys.discoverUsers(req.auth!.userId, q, limit),
+          CACHE_TTL.discoverUsers,
+          () => messagingStore.discoverUsers(req.auth!.userId, q, limit)
         );
         sendSuccess(res, { users });
       } catch (err) {
@@ -64,7 +73,11 @@ export function createContactsRouter(
     async (req, res, next) => {
       try {
         const status = req.query.status as "accepted" | "pending" | undefined;
-        const contacts = await messagingStore.listContacts(req.auth!.userId, status);
+        const contacts = await cache.getOrSet(
+          CacheKeys.contacts(req.auth!.userId, status),
+          CACHE_TTL.contacts,
+          () => messagingStore.listContacts(req.auth!.userId, status)
+        );
         const hub = getRealtime();
         const enriched = contacts.map((c) => ({
           ...c,
@@ -91,6 +104,10 @@ export function createContactsRouter(
           req.body.targetUserId,
           req.body.nickname
         );
+        await Promise.all([
+          invalidateContactsForUsers(cache, [req.auth!.userId, req.body.targetUserId]),
+          cache.del(CacheKeys.notifications(req.body.targetUserId)),
+        ]);
         getRealtime()?.emitToUsers([req.body.targetUserId], "notification:new", {
           type: "contact_request",
           title: "New contact request",
@@ -113,6 +130,7 @@ export function createContactsRouter(
           String(req.params.id),
           req.body.action
         );
+        await invalidateContactsForUsers(cache, [req.auth!.userId, contact.peer.id]);
         sendSuccess(res, { contact });
       } catch (err) {
         next(err);
@@ -131,6 +149,7 @@ export function createContactsRouter(
           String(req.params.id)
         );
         if (!removed) throw new AppError(404, "NOT_FOUND", "Contact not found.");
+        await invalidateContactsForUsers(cache, [req.auth!.userId]);
         sendSuccess(res, { removed: true });
       } catch (err) {
         next(err);

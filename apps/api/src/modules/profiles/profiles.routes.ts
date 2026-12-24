@@ -9,6 +9,7 @@ import {
 import type { Redis } from "ioredis";
 import type { AppEnv } from "../../config/env.js";
 import { AppError } from "../../lib/errors.js";
+import { CACHE_TTL, CacheKeys, invalidateProfileCache, RedisCache } from "../../lib/cache.js";
 import { sendSuccess } from "../../lib/http.js";
 import { createRateLimiter } from "../../middleware/rateLimit.js";
 import { validate } from "../../middleware/validate.js";
@@ -22,7 +23,8 @@ export function createProfilesRouter(
   env: AppEnv,
   store: NodusStore,
   redis: Redis | null,
-  authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>
+  authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
+  cache: RedisCache = new RedisCache(redis)
 ) {
   const router = Router();
   const checkUsernameLimit = createRateLimiter({
@@ -50,9 +52,10 @@ export function createProfilesRouter(
           });
           return;
         }
-        const available = await store.isUsernameAvailable(
-          parsed.data,
-          req.auth?.userId
+        const available = await cache.getOrSet(
+          CacheKeys.usernameCheck(parsed.data, req.auth?.userId),
+          CACHE_TTL.usernameCheck,
+          () => store.isUsernameAvailable(parsed.data, req.auth?.userId)
         );
         sendSuccess(res, {
           username: parsed.data,
@@ -68,14 +71,22 @@ export function createProfilesRouter(
 
   router.get("/me", authenticate, async (req, res, next) => {
     try {
-      const profile = await store.getProfileById(req.auth!.userId);
-      if (!profile) {
+      const payload = await cache.getOrSet(
+        CacheKeys.profileMe(req.auth!.userId),
+        CACHE_TTL.profileMe,
+        async () => {
+          const profile = await store.getProfileById(req.auth!.userId);
+          if (!profile) return null;
+          const settings = await store.getSettings(req.auth!.userId);
+          return { profile, settings };
+        }
+      );
+      if (!payload) {
         throw new AppError(404, "NOT_FOUND", "Profile not found. Call /auth/bootstrap first.");
       }
-      const settings = await store.getSettings(req.auth!.userId);
       sendSuccess(res, {
-        profile: { ...profile, email: req.auth!.email },
-        settings,
+        profile: { ...payload.profile, email: req.auth!.email },
+        settings: payload.settings,
       });
     } catch (err) {
       next(err);
@@ -88,6 +99,7 @@ export function createProfilesRouter(
     validate({ body: UpdateProfileSchema }),
     async (req, res, next) => {
       try {
+        const previous = await store.getProfileById(req.auth!.userId);
         if (req.body.username) {
           const available = await store.isUsernameAvailable(
             req.body.username,
@@ -98,6 +110,11 @@ export function createProfilesRouter(
           }
         }
         const profile = await store.updateProfile(req.auth!.userId, req.body);
+        await invalidateProfileCache(cache, req.auth!.userId, [
+          previous?.username,
+          profile.username,
+          req.body.username,
+        ]);
         sendSuccess(res, { profile: { ...profile, email: req.auth!.email } });
       } catch (err) {
         next(err);
@@ -151,7 +168,12 @@ export function createProfilesRouter(
 
   router.get("/:idOrUsername", authenticate, async (req, res, next) => {
     try {
-      const profile = await store.getPublicProfile(String(req.params.idOrUsername));
+      const target = String(req.params.idOrUsername);
+      const profile = await cache.getOrSet(
+        CacheKeys.profilePublic(target),
+        CACHE_TTL.profilePublic,
+        () => store.getPublicProfile(target)
+      );
       if (!profile) {
         throw new AppError(404, "NOT_FOUND", "User not found.");
       }

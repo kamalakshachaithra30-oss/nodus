@@ -21,6 +21,14 @@ import {
   UpdateMemberRoleSchema,
 } from "@nodus/shared-types";
 import { AppError } from "../../lib/errors.js";
+import {
+  CACHE_PREFIX,
+  CACHE_TTL,
+  CacheKeys,
+  invalidateCommunityCache,
+  invalidateGroupCache,
+  RedisCache,
+} from "../../lib/cache.js";
 import { sendSuccess } from "../../lib/http.js";
 import { validate } from "../../middleware/validate.js";
 import type { RealtimeHub } from "../../realtime/socket-server.js";
@@ -41,13 +49,19 @@ const DiscoverQuery = z.object({
 export function createGroupsRouter(
   groupsStore: GroupsStore,
   authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
-  getRealtime: () => RealtimeHub | null
+  getRealtime: () => RealtimeHub | null,
+  cache: RedisCache = new RedisCache(null)
 ) {
   const router = Router();
 
   router.get("/", authenticate, async (req, res, next) => {
     try {
-      sendSuccess(res, { groups: await groupsStore.listMyGroups(req.auth!.userId) });
+      const groups = await cache.getOrSet(
+        CacheKeys.groupsList(req.auth!.userId),
+        CACHE_TTL.groupsList,
+        () => groupsStore.listMyGroups(req.auth!.userId)
+      );
+      sendSuccess(res, { groups });
     } catch (err) {
       next(err);
     }
@@ -56,8 +70,13 @@ export function createGroupsRouter(
   router.post("/", authenticate, validate({ body: CreateGroupSchema }), async (req, res, next) => {
     try {
       const group = await groupsStore.createGroup(req.auth!.userId, req.body);
+      const memberIds = [req.auth!.userId, ...req.body.initialMemberIds];
+      await invalidateGroupCache(cache, group.id, {
+        memberUserIds: memberIds,
+        includeMembers: true,
+      });
       getRealtime()?.emitToUsers(
-        [req.auth!.userId, ...req.body.initialMemberIds],
+        memberIds,
         GROUP_SOCKET_EVENTS.GROUP_CREATED,
         { group }
       );
@@ -70,6 +89,10 @@ export function createGroupsRouter(
   router.post("/invitations/join", authenticate, validate({ body: JoinByInvitationSchema }), async (req, res, next) => {
     try {
       const group = await groupsStore.joinByInvitation(req.auth!.userId, req.body.token);
+      await invalidateGroupCache(cache, group.id, {
+        memberUserIds: [req.auth!.userId],
+        includeMembers: true,
+      });
       sendSuccess(res, { group });
     } catch (err) {
       next(err);
@@ -79,6 +102,7 @@ export function createGroupsRouter(
   router.post("/polls/:pollId/vote", authenticate, validate({ params: PollParams, body: CastPollVoteSchema }), async (req, res, next) => {
     try {
       const poll = await groupsStore.votePoll(String(req.params.pollId), req.auth!.userId, req.body.optionIds);
+      await invalidateGroupCache(cache, poll.groupId, { includePolls: true });
       sendSuccess(res, { poll });
     } catch (err) {
       next(err);
@@ -88,6 +112,7 @@ export function createGroupsRouter(
   router.post("/events/:eventId/rsvp", authenticate, validate({ params: EventParams, body: RsvpEventSchema }), async (req, res, next) => {
     try {
       const event = await groupsStore.rsvpEvent(String(req.params.eventId), req.auth!.userId, req.body.status);
+      await invalidateGroupCache(cache, event.groupId, { includeEvents: true });
       sendSuccess(res, { event });
     } catch (err) {
       next(err);
@@ -96,7 +121,12 @@ export function createGroupsRouter(
 
   router.get("/:id", authenticate, validate({ params: IdParams }), async (req, res, next) => {
     try {
-      const group = await groupsStore.getGroupForUser(String(req.params.id), req.auth!.userId);
+      const groupId = String(req.params.id);
+      const group = await cache.getOrSet(
+        CacheKeys.groupDetail(req.auth!.userId, groupId),
+        CACHE_TTL.groupDetail,
+        () => groupsStore.getGroupForUser(groupId, req.auth!.userId)
+      );
       if (!group) throw new AppError(404, "NOT_FOUND", "Group not found.");
       sendSuccess(res, { group });
     } catch (err) {
@@ -106,7 +136,9 @@ export function createGroupsRouter(
 
   router.patch("/:id", authenticate, validate({ params: IdParams, body: UpdateGroupSchema }), async (req, res, next) => {
     try {
-      const group = await groupsStore.updateGroup(String(req.params.id), req.auth!.userId, req.body);
+      const groupId = String(req.params.id);
+      const group = await groupsStore.updateGroup(groupId, req.auth!.userId, req.body);
+      await invalidateGroupCache(cache, groupId, { invalidateAllGroupLists: true });
       sendSuccess(res, { group });
     } catch (err) {
       next(err);
@@ -115,8 +147,15 @@ export function createGroupsRouter(
 
   router.delete("/:id", authenticate, validate({ params: IdParams }), async (req, res, next) => {
     try {
-      const members = await groupsStore.deleteGroup(String(req.params.id), req.auth!.userId);
-      getRealtime()?.emitToUsers(members, GROUP_SOCKET_EVENTS.GROUP_DELETED, { groupId: String(req.params.id) });
+      const groupId = String(req.params.id);
+      const members = await groupsStore.deleteGroup(groupId, req.auth!.userId);
+      await invalidateGroupCache(cache, groupId, {
+        memberUserIds: members,
+        includeMembers: true,
+        includePolls: true,
+        includeEvents: true,
+      });
+      getRealtime()?.emitToUsers(members, GROUP_SOCKET_EVENTS.GROUP_DELETED, { groupId });
       sendSuccess(res, { deleted: true });
     } catch (err) {
       next(err);
@@ -125,7 +164,13 @@ export function createGroupsRouter(
 
   router.get("/:id/members", authenticate, validate({ params: IdParams }), async (req, res, next) => {
     try {
-      sendSuccess(res, { members: await groupsStore.listGroupMembers(String(req.params.id), req.auth!.userId) });
+      const groupId = String(req.params.id);
+      const members = await cache.getOrSet(
+        CacheKeys.groupMembers(req.auth!.userId, groupId),
+        CACHE_TTL.groupMembers,
+        () => groupsStore.listGroupMembers(groupId, req.auth!.userId)
+      );
+      sendSuccess(res, { members });
     } catch (err) {
       next(err);
     }
@@ -133,13 +178,18 @@ export function createGroupsRouter(
 
   router.patch("/:id/members/:userId/role", authenticate, validate({ params: MemberParams, body: UpdateMemberRoleSchema }), async (req, res, next) => {
     try {
+      const groupId = String(req.params.id);
       const member = await groupsStore.updateMemberRole(
-        String(req.params.id),
+        groupId,
         req.auth!.userId,
         String(req.params.userId),
         req.body.role,
         req.body.restrictionReason
       );
+      await invalidateGroupCache(cache, groupId, {
+        memberUserIds: [String(req.params.userId)],
+        includeMembers: true,
+      });
       sendSuccess(res, { member });
     } catch (err) {
       next(err);
@@ -148,7 +198,12 @@ export function createGroupsRouter(
 
   router.delete("/:id/members/:userId", authenticate, validate({ params: MemberParams }), async (req, res, next) => {
     try {
-      await groupsStore.removeMember(String(req.params.id), req.auth!.userId, String(req.params.userId));
+      const groupId = String(req.params.id);
+      await groupsStore.removeMember(groupId, req.auth!.userId, String(req.params.userId));
+      await invalidateGroupCache(cache, groupId, {
+        memberUserIds: [String(req.params.userId)],
+        includeMembers: true,
+      });
       sendSuccess(res, { removed: true });
     } catch (err) {
       next(err);
@@ -157,7 +212,12 @@ export function createGroupsRouter(
 
   router.post("/:id/leave", authenticate, validate({ params: IdParams }), async (req, res, next) => {
     try {
-      await groupsStore.leaveGroup(String(req.params.id), req.auth!.userId);
+      const groupId = String(req.params.id);
+      await groupsStore.leaveGroup(groupId, req.auth!.userId);
+      await invalidateGroupCache(cache, groupId, {
+        memberUserIds: [req.auth!.userId],
+        includeMembers: true,
+      });
       sendSuccess(res, { left: true });
     } catch (err) {
       next(err);
@@ -166,7 +226,12 @@ export function createGroupsRouter(
 
   router.post("/:id/transfer-ownership", authenticate, validate({ params: IdParams, body: TransferOwnershipSchema }), async (req, res, next) => {
     try {
-      await groupsStore.transferOwnership(String(req.params.id), req.auth!.userId, req.body.newOwnerUserId);
+      const groupId = String(req.params.id);
+      await groupsStore.transferOwnership(groupId, req.auth!.userId, req.body.newOwnerUserId);
+      await invalidateGroupCache(cache, groupId, {
+        memberUserIds: [req.auth!.userId, req.body.newOwnerUserId],
+        includeMembers: true,
+      });
       sendSuccess(res, { transferred: true });
     } catch (err) {
       next(err);
@@ -218,7 +283,12 @@ export function createGroupsRouter(
 
   router.post("/:id/join-requests/:reqId/respond", authenticate, validate({ params: ReqParams, body: RespondJoinRequestSchema }), async (req, res, next) => {
     try {
-      const request = await groupsStore.respondJoinRequest(String(req.params.id), req.auth!.userId, String(req.params.reqId), req.body.action);
+      const groupId = String(req.params.id);
+      const request = await groupsStore.respondJoinRequest(groupId, req.auth!.userId, String(req.params.reqId), req.body.action);
+      await invalidateGroupCache(cache, groupId, {
+        invalidateAllGroupLists: req.body.action === "approve",
+        includeMembers: req.body.action === "approve",
+      });
       sendSuccess(res, { request });
     } catch (err) {
       next(err);
@@ -227,7 +297,12 @@ export function createGroupsRouter(
 
   router.post("/:id/bans", authenticate, validate({ params: IdParams, body: CreateBanSchema }), async (req, res, next) => {
     try {
-      await groupsStore.banMember(String(req.params.id), req.auth!.userId, req.body.userId, req.body.reason, req.body.durationHours);
+      const groupId = String(req.params.id);
+      await groupsStore.banMember(groupId, req.auth!.userId, req.body.userId, req.body.reason, req.body.durationHours);
+      await invalidateGroupCache(cache, groupId, {
+        memberUserIds: [req.body.userId],
+        includeMembers: true,
+      });
       sendSuccess(res, { banned: true }, 201);
     } catch (err) {
       next(err);
@@ -236,7 +311,9 @@ export function createGroupsRouter(
 
   router.delete("/:id/bans/:userId", authenticate, validate({ params: MemberParams }), async (req, res, next) => {
     try {
-      await groupsStore.unbanMember(String(req.params.id), req.auth!.userId, String(req.params.userId));
+      const groupId = String(req.params.id);
+      await groupsStore.unbanMember(groupId, req.auth!.userId, String(req.params.userId));
+      await invalidateGroupCache(cache, groupId, { includeMembers: true });
       sendSuccess(res, { unbanned: true });
     } catch (err) {
       next(err);
@@ -262,7 +339,13 @@ export function createGroupsRouter(
 
   router.get("/:id/polls", authenticate, validate({ params: IdParams }), async (req, res, next) => {
     try {
-      sendSuccess(res, { polls: await groupsStore.listPolls(String(req.params.id), req.auth!.userId) });
+      const groupId = String(req.params.id);
+      const polls = await cache.getOrSet(
+        CacheKeys.groupPolls(req.auth!.userId, groupId),
+        CACHE_TTL.groupPolls,
+        () => groupsStore.listPolls(groupId, req.auth!.userId)
+      );
+      sendSuccess(res, { polls });
     } catch (err) {
       next(err);
     }
@@ -270,7 +353,9 @@ export function createGroupsRouter(
 
   router.post("/:id/polls", authenticate, validate({ params: IdParams, body: CreatePollSchema }), async (req, res, next) => {
     try {
-      const poll = await groupsStore.createPoll(String(req.params.id), req.auth!.userId, req.body);
+      const groupId = String(req.params.id);
+      const poll = await groupsStore.createPoll(groupId, req.auth!.userId, req.body);
+      await invalidateGroupCache(cache, groupId, { includePolls: true });
       sendSuccess(res, { poll }, 201);
     } catch (err) {
       next(err);
@@ -279,7 +364,13 @@ export function createGroupsRouter(
 
   router.get("/:id/events", authenticate, validate({ params: IdParams }), async (req, res, next) => {
     try {
-      sendSuccess(res, { events: await groupsStore.listEvents(String(req.params.id), req.auth!.userId) });
+      const groupId = String(req.params.id);
+      const events = await cache.getOrSet(
+        CacheKeys.groupEvents(req.auth!.userId, groupId),
+        CACHE_TTL.groupEvents,
+        () => groupsStore.listEvents(groupId, req.auth!.userId)
+      );
+      sendSuccess(res, { events });
     } catch (err) {
       next(err);
     }
@@ -287,7 +378,9 @@ export function createGroupsRouter(
 
   router.post("/:id/events", authenticate, validate({ params: IdParams, body: CreateGroupEventSchema }), async (req, res, next) => {
     try {
-      const event = await groupsStore.createEvent(String(req.params.id), req.auth!.userId, req.body);
+      const groupId = String(req.params.id);
+      const event = await groupsStore.createEvent(groupId, req.auth!.userId, req.body);
+      await invalidateGroupCache(cache, groupId, { includeEvents: true });
       sendSuccess(res, { event }, 201);
     } catch (err) {
       next(err);
@@ -299,13 +392,19 @@ export function createGroupsRouter(
 
 export function createCommunitiesRouter(
   groupsStore: GroupsStore,
-  authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>
+  authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
+  cache: RedisCache = new RedisCache(null)
 ) {
   const router = Router();
 
   router.get("/", authenticate, async (req, res, next) => {
     try {
-      sendSuccess(res, { communities: await groupsStore.listMyCommunities(req.auth!.userId) });
+      const communities = await cache.getOrSet(
+        CacheKeys.communitiesList(req.auth!.userId),
+        CACHE_TTL.communitiesList,
+        () => groupsStore.listMyCommunities(req.auth!.userId)
+      );
+      sendSuccess(res, { communities });
     } catch (err) {
       next(err);
     }
@@ -313,9 +412,12 @@ export function createCommunitiesRouter(
 
   router.get("/discover", authenticate, validate({ query: DiscoverQuery }), async (req, res, next) => {
     try {
-      const communities = await groupsStore.discoverPublicCommunities(
-        req.query.q ? String(req.query.q) : undefined,
-        req.query.category as z.infer<typeof GroupCategorySchema> | undefined
+      const q = req.query.q ? String(req.query.q) : undefined;
+      const category = req.query.category as z.infer<typeof GroupCategorySchema> | undefined;
+      const communities = await cache.getOrSet(
+        CacheKeys.communitiesDiscover(q, category),
+        CACHE_TTL.communitiesDiscover,
+        () => groupsStore.discoverPublicCommunities(q, category)
       );
       sendSuccess(res, { communities });
     } catch (err) {
@@ -326,6 +428,11 @@ export function createCommunitiesRouter(
   router.post("/", authenticate, validate({ body: CreateCommunitySchema }), async (req, res, next) => {
     try {
       const community = await groupsStore.createCommunity(req.auth!.userId, req.body);
+      await invalidateCommunityCache(cache, community.id, {
+        userId: req.auth!.userId,
+        includeDiscover: true,
+        includeChannels: true,
+      });
       sendSuccess(res, { community }, 201);
     } catch (err) {
       next(err);
@@ -334,7 +441,12 @@ export function createCommunitiesRouter(
 
   router.get("/:id", authenticate, validate({ params: IdParams }), async (req, res, next) => {
     try {
-      const community = await groupsStore.getCommunityForUser(String(req.params.id), req.auth!.userId);
+      const communityId = String(req.params.id);
+      const community = await cache.getOrSet(
+        CacheKeys.communityDetail(req.auth!.userId, communityId),
+        CACHE_TTL.communityDetail,
+        () => groupsStore.getCommunityForUser(communityId, req.auth!.userId)
+      );
       if (!community) throw new AppError(404, "NOT_FOUND", "Community not found.");
       sendSuccess(res, { community });
     } catch (err) {
@@ -344,7 +456,12 @@ export function createCommunitiesRouter(
 
   router.post("/:id/join", authenticate, validate({ params: IdParams }), async (req, res, next) => {
     try {
-      const community = await groupsStore.joinPublicCommunity(String(req.params.id), req.auth!.userId);
+      const communityId = String(req.params.id);
+      const community = await groupsStore.joinPublicCommunity(communityId, req.auth!.userId);
+      await invalidateCommunityCache(cache, communityId, {
+        userId: req.auth!.userId,
+        includeDiscover: true,
+      });
       sendSuccess(res, { community });
     } catch (err) {
       next(err);
@@ -353,7 +470,13 @@ export function createCommunitiesRouter(
 
   router.get("/:id/channels", authenticate, validate({ params: IdParams }), async (req, res, next) => {
     try {
-      sendSuccess(res, { channels: await groupsStore.listChannels(String(req.params.id), req.auth!.userId) });
+      const communityId = String(req.params.id);
+      const channels = await cache.getOrSet(
+        CacheKeys.communityChannels(req.auth!.userId, communityId),
+        CACHE_TTL.communityChannels,
+        () => groupsStore.listChannels(communityId, req.auth!.userId)
+      );
+      sendSuccess(res, { channels });
     } catch (err) {
       next(err);
     }
@@ -361,7 +484,9 @@ export function createCommunitiesRouter(
 
   router.post("/:id/channels", authenticate, validate({ params: IdParams, body: CreateChannelSchema }), async (req, res, next) => {
     try {
-      const channel = await groupsStore.createChannel(String(req.params.id), req.auth!.userId, req.body);
+      const communityId = String(req.params.id);
+      const channel = await groupsStore.createChannel(communityId, req.auth!.userId, req.body);
+      await invalidateCommunityCache(cache, communityId, { includeChannels: true });
       sendSuccess(res, { channel }, 201);
     } catch (err) {
       next(err);
@@ -371,6 +496,7 @@ export function createCommunitiesRouter(
   router.delete("/channels/:channelId", authenticate, validate({ params: ChannelParams }), async (req, res, next) => {
     try {
       await groupsStore.deleteChannel(String(req.params.channelId), req.auth!.userId);
+      await cache.delByPrefix(`${CACHE_PREFIX}comm:channels:`);
       sendSuccess(res, { deleted: true });
     } catch (err) {
       next(err);

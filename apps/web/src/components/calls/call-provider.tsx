@@ -10,6 +10,7 @@ import React, {
   useState,
 } from "react";
 import {
+  Expand,
   Maximize2,
   Mic,
   MicOff,
@@ -18,6 +19,7 @@ import {
   MonitorOff,
   Phone,
   PhoneOff,
+  Shrink,
   Signal,
   Video,
   VideoOff,
@@ -36,6 +38,8 @@ import { useAuth } from "@/components/auth/auth-provider";
 import { useSocket } from "@/lib/socket/socket-provider";
 import { apiRequest } from "@/lib/api-client";
 
+type CallViewMode = "minimized" | "compact" | "expanded";
+
 interface ActiveCallState {
   call: CallSessionRecord;
   peerName: string;
@@ -44,7 +48,7 @@ interface ActiveCallState {
   audioEnabled: boolean;
   videoEnabled: boolean;
   screenSharing: boolean;
-  minimized: boolean;
+  viewMode: CallViewMode;
   quality: CallQualityLevel;
   durationSec: number;
 }
@@ -67,14 +71,27 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const { socket } = useSocket();
 
   const [active, setActive] = useState<ActiveCallState | null>(null);
+  const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const screenTrackRef = useRef<MediaStreamTrack | null>(null);
+  const screenPreviewStreamRef = useRef<MediaStream | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const pendingOfferRef = useRef<{ callId: string; fromUserId: string; sdp: string } | null>(null);
+  const pendingAcceptedRef = useRef<{ callId: string; byUserId: string } | null>(null);
+  const activeCallIdRef = useRef<string | null>(null);
   const statsTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const durationTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(() => {
+    activeCallIdRef.current = active?.call.id ?? null;
+  }, [active?.call.id]);
 
   const cleanupMedia = useCallback(() => {
     if (statsTimerRef.current) clearInterval(statsTimerRef.current);
@@ -82,21 +99,129 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     statsTimerRef.current = null;
     durationTimerRef.current = null;
 
+    pendingIceRef.current = [];
+    pendingOfferRef.current = null;
+    pendingAcceptedRef.current = null;
+    activeCallIdRef.current = null;
+
     screenTrackRef.current?.stop();
     screenTrackRef.current = null;
+    screenPreviewStreamRef.current = null;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    }
+    setIsFullscreen(false);
     localStreamRef.current?.getTracks().forEach((t) => t.stop());
     localStreamRef.current = null;
     remoteStreamRef.current = null;
+    if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
+    if (localVideoRef.current) localVideoRef.current.srcObject = null;
+    if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
     pcRef.current?.close();
     pcRef.current = null;
+    setHasRemoteVideo(false);
   }, []);
 
   const attachStreams = useCallback(() => {
-    if (localVideoRef.current && localStreamRef.current) {
-      localVideoRef.current.srcObject = localStreamRef.current;
+    if (remoteAudioRef.current && remoteStreamRef.current) {
+      if (remoteAudioRef.current.srcObject !== remoteStreamRef.current) {
+        remoteAudioRef.current.srcObject = remoteStreamRef.current;
+      }
+      remoteAudioRef.current.muted = false;
+      void remoteAudioRef.current.play().catch(() => {});
+    }
+    const localPreview = screenPreviewStreamRef.current ?? localStreamRef.current;
+    if (localVideoRef.current && localPreview) {
+      if (localVideoRef.current.srcObject !== localPreview) {
+        localVideoRef.current.srcObject = localPreview;
+      }
+      void localVideoRef.current.play().catch(() => {});
     }
     if (remoteVideoRef.current && remoteStreamRef.current) {
-      remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      if (remoteVideoRef.current.srcObject !== remoteStreamRef.current) {
+        remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      }
+      void remoteVideoRef.current.play().catch(() => {});
+    }
+  }, []);
+
+  const flushPendingIce = useCallback(async (pc: RTCPeerConnection) => {
+    if (!pc.remoteDescription || pendingIceRef.current.length === 0) return;
+    const queued = pendingIceRef.current.splice(0, pendingIceRef.current.length);
+    for (const candidate of queued) {
+      try {
+        await pc.addIceCandidate(candidate);
+      } catch {
+        // Ignore stale candidate
+      }
+    }
+  }, []);
+
+  const sendOffer = useCallback(
+    async (pc: RTCPeerConnection, callId: string, targetUserId: string) => {
+      if (!socket) return;
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit(CALL_SOCKET_EVENTS.SIGNAL, {
+        callId,
+        targetUserId,
+        signal: { type: "offer", sdp: offer.sdp },
+      } satisfies CallSignalPayload);
+    },
+    [socket]
+  );
+
+  const handleRemoteOffer = useCallback(
+    async (pc: RTCPeerConnection, callId: string, fromUserId: string, sdp: string) => {
+      if (!socket) return;
+      // Handle glare safely when both sides send offers simultaneously
+      if (pc.signalingState === "have-local-offer") {
+        await pc.setLocalDescription({ type: "rollback" }).catch(() => {});
+      }
+      await pc.setRemoteDescription({ type: "offer", sdp });
+      await flushPendingIce(pc);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit(CALL_SOCKET_EVENTS.SIGNAL, {
+        callId,
+        targetUserId: fromUserId,
+        signal: { type: "answer", sdp: answer.sdp },
+      } satisfies CallSignalPayload);
+    },
+    [socket, flushPendingIce]
+  );
+
+  // Re-attach media elements whenever switching between minimized/compact/expanded views
+  useEffect(() => {
+    if (active) attachStreams();
+  }, [active?.viewMode, active?.videoEnabled, active?.screenSharing, hasRemoteVideo, attachStreams, active]);
+
+  // Keep native fullscreen indicator in sync and allow Escape to shrink expanded call view
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !document.fullscreenElement) {
+        setActive((prev) => (prev && prev.viewMode === "expanded" ? { ...prev, viewMode: "compact" } : prev));
+      }
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (stageRef.current?.requestFullscreen) {
+        setActive((prev) => (prev ? { ...prev, viewMode: "expanded" } : prev));
+        await stageRef.current.requestFullscreen();
+      }
+    } catch {
+      // Fallback: expanded theater mode still works
     }
   }, []);
 
@@ -146,9 +271,21 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       remoteStreamRef.current = new MediaStream();
 
       pc.ontrack = (ev) => {
-        ev.streams[0]?.getTracks().forEach((t) => {
-          remoteStreamRef.current?.addTrack(t);
-        });
+        const remote = remoteStreamRef.current ?? new MediaStream();
+        remoteStreamRef.current = remote;
+        const incomingTracks =
+          ev.streams[0]?.getTracks().length ? ev.streams[0].getTracks() : [ev.track];
+        for (const t of incomingTracks) {
+          if (!remote.getTracks().some((existing) => existing.id === t.id)) {
+            remote.addTrack(t);
+          }
+          if (t.kind === "video") {
+            setHasRemoteVideo(true);
+            t.addEventListener("ended", () => {
+              setHasRemoteVideo(remote.getVideoTracks().some((vt) => vt.readyState === "live"));
+            });
+          }
+        }
         attachStreams();
       };
 
@@ -249,42 +386,83 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           audioEnabled: true,
           videoEnabled: params.mediaKind === "video",
           screenSharing: false,
-          minimized: false,
+          viewMode: params.mediaKind === "video" ? "expanded" : "compact",
           quality: "good",
           durationSec: 0,
         });
 
         const pc = await createPeerConnection(call.id, params.peerUserId);
         stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+        activeCallIdRef.current = call.id;
         attachStreams();
+
+        // If the recipient accepted while ICE servers were still loading, send offer now!
+        if (pendingAcceptedRef.current && pendingAcceptedRef.current.callId === call.id) {
+          const accepted = pendingAcceptedRef.current;
+          pendingAcceptedRef.current = null;
+          setActive((prev) => (prev ? { ...prev, statusLabel: "Connecting..." } : prev));
+          await sendOffer(pc, accepted.callId, accepted.byUserId);
+        }
       } catch (err) {
         cleanupMedia();
         toast.error(err instanceof Error ? err.message : "Could not start call.");
       }
     },
-    [session, user, active, captureMedia, createPeerConnection, attachStreams, cleanupMedia]
+    [session, user, active, captureMedia, createPeerConnection, attachStreams, cleanupMedia, sendOffer]
   );
 
   const acceptIncoming = useCallback(async () => {
     if (!active || !session || !socket) return;
+    const callId = active.call.id;
+    const initiatorUserId = active.call.initiatorUserId;
     try {
       const wantVideo = active.call.mediaKind === "video";
       const stream = await captureMedia(wantVideo);
       localStreamRef.current = stream;
 
-      await apiRequest(`/api/v1/calls/${active.call.id}/accept`, {
+      // CRITICAL: Create PeerConnection & attach local tracks BEFORE calling /accept,
+      // because /accept immediately triggers call:accepted -> caller's SDP offer.
+      const pc = await createPeerConnection(callId, initiatorUserId);
+      stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+      activeCallIdRef.current = callId;
+      setActive((prev) =>
+        prev
+          ? {
+              ...prev,
+              statusLabel: "Connecting...",
+              videoEnabled: wantVideo,
+              viewMode: wantVideo ? "expanded" : prev.viewMode,
+            }
+          : prev
+      );
+      attachStreams();
+
+      await apiRequest(`/api/v1/calls/${callId}/accept`, {
         method: "POST",
         token: session.access_token,
       });
 
-      const pc = await createPeerConnection(active.call.id, active.call.initiatorUserId);
-      stream.getTracks().forEach((t) => pc.addTrack(t, stream));
-      setActive((prev) => (prev ? { ...prev, statusLabel: "Connecting...", videoEnabled: wantVideo } : prev));
-      attachStreams();
+      // If an offer arrived during the transition, process it immediately
+      if (pendingOfferRef.current && pendingOfferRef.current.callId === callId) {
+        const offer = pendingOfferRef.current;
+        pendingOfferRef.current = null;
+        await handleRemoteOffer(pc, offer.callId, offer.fromUserId, offer.sdp);
+      }
     } catch (err) {
+      cleanupMedia();
+      setActive(null);
       toast.error(err instanceof Error ? err.message : "Microphone/camera permission denied.");
     }
-  }, [active, session, socket, captureMedia, createPeerConnection, attachStreams]);
+  }, [
+    active,
+    session,
+    socket,
+    captureMedia,
+    createPeerConnection,
+    attachStreams,
+    cleanupMedia,
+    handleRemoteOffer,
+  ]);
 
   const declineIncoming = useCallback(async () => {
     if (!active || !session) return;
@@ -365,10 +543,12 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     if (active.screenSharing) {
       screenTrackRef.current?.stop();
       screenTrackRef.current = null;
+      screenPreviewStreamRef.current = null;
       const camTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
       const sender = pcRef.current.getSenders().find((s) => s.track?.kind === "video");
-      if (sender && camTrack) await sender.replaceTrack(camTrack);
+      if (sender) await sender.replaceTrack(camTrack);
       setActive((prev) => (prev ? { ...prev, screenSharing: false } : prev));
+      attachStreams();
       return;
     }
 
@@ -377,6 +557,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       const sTrack = display.getVideoTracks()[0];
       if (!sTrack) return;
       screenTrackRef.current = sTrack;
+      screenPreviewStreamRef.current = new MediaStream([sTrack]);
       const sender = pcRef.current.getSenders().find((s) => s.track?.kind === "video");
       if (sender) {
         await sender.replaceTrack(sTrack);
@@ -391,9 +572,16 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         } satisfies CallSignalPayload);
       }
       sTrack.onended = () => {
+        screenTrackRef.current = null;
+        screenPreviewStreamRef.current = null;
+        const camTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
+        const activeSender = pcRef.current?.getSenders().find((s) => s.track?.kind === "video");
+        if (activeSender) void activeSender.replaceTrack(camTrack);
         setActive((prev) => (prev ? { ...prev, screenSharing: false } : prev));
+        attachStreams();
       };
-      setActive((prev) => (prev ? { ...prev, screenSharing: true } : prev));
+      setActive((prev) => (prev ? { ...prev, screenSharing: true, viewMode: "expanded" } : prev));
+      attachStreams();
     } catch {
       toast.error("Screen sharing cancelled or unsupported.");
     }
@@ -415,7 +603,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           audioEnabled: true,
           videoEnabled: payload.call.mediaKind === "video",
           screenSharing: false,
-          minimized: false,
+          viewMode: "compact",
           quality: "good",
           durationSec: 0,
         };
@@ -423,16 +611,19 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     };
 
     const onAccepted = async (payload: { call: CallSessionRecord; byUserId: string }) => {
+      if (payload.byUserId === user.id) return;
       const pc = pcRef.current;
-      if (!pc || payload.byUserId === user.id) return;
+      if (!pc) {
+        // Buffer accepted event until caller finishes creating PeerConnection
+        pendingAcceptedRef.current = { callId: payload.call.id, byUserId: payload.byUserId };
+        return;
+      }
       setActive((prev) => (prev ? { ...prev, statusLabel: "Connecting..." } : prev));
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      socket.emit(CALL_SOCKET_EVENTS.SIGNAL, {
-        callId: payload.call.id,
-        targetUserId: payload.byUserId,
-        signal: { type: "offer", sdp: offer.sdp },
-      } satisfies CallSignalPayload);
+      try {
+        await sendOffer(pc, payload.call.id, payload.byUserId);
+      } catch {
+        toast.error("Failed to negotiate call audio.");
+      }
     };
 
     const onSignal = async (payload: {
@@ -441,21 +632,33 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       signal: CallSignalPayload["signal"];
     }) => {
       const pc = pcRef.current;
-      if (!pc) return;
+      if (!pc) {
+        // Buffer early offer/ICE frames instead of silently dropping them
+        if (payload.signal.type === "offer" && payload.signal.sdp) {
+          pendingOfferRef.current = {
+            callId: payload.callId,
+            fromUserId: payload.fromUserId,
+            sdp: payload.signal.sdp,
+          };
+        } else if (payload.signal.type === "ice" && payload.signal.candidate) {
+          pendingIceRef.current.push(payload.signal.candidate);
+        }
+        return;
+      }
       try {
         if (payload.signal.type === "offer" && payload.signal.sdp) {
-          await pc.setRemoteDescription({ type: "offer", sdp: payload.signal.sdp });
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          socket.emit(CALL_SOCKET_EVENTS.SIGNAL, {
-            callId: payload.callId,
-            targetUserId: payload.fromUserId,
-            signal: { type: "answer", sdp: answer.sdp },
-          } satisfies CallSignalPayload);
+          await handleRemoteOffer(pc, payload.callId, payload.fromUserId, payload.signal.sdp);
         } else if (payload.signal.type === "answer" && payload.signal.sdp) {
-          await pc.setRemoteDescription({ type: "answer", sdp: payload.signal.sdp });
+          if (pc.signalingState === "have-local-offer") {
+            await pc.setRemoteDescription({ type: "answer", sdp: payload.signal.sdp });
+            await flushPendingIce(pc);
+          }
         } else if (payload.signal.type === "ice" && payload.signal.candidate) {
-          await pc.addIceCandidate(payload.signal.candidate);
+          if (pc.remoteDescription) {
+            await pc.addIceCandidate(payload.signal.candidate);
+          } else {
+            pendingIceRef.current.push(payload.signal.candidate);
+          }
         }
       } catch {
         // Ignore stale signaling frame
@@ -480,7 +683,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       socket.off(CALL_SOCKET_EVENTS.REJECTED, onEnded);
       socket.off(CALL_SOCKET_EVENTS.ENDED, onEnded);
     };
-  }, [socket, user, cleanupMedia]);
+  }, [socket, user, cleanupMedia, sendOffer, handleRemoteOffer, flushPendingIce]);
 
   const fmtDuration = (s: number) =>
     `${Math.floor(s / 60).toString().padStart(2, "0")}:${(s % 60).toString().padStart(2, "0")}`;
@@ -493,17 +696,28 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
 
       {active && (
         <div
-          className={`fixed z-[90] transition-all ${
-            active.minimized
-              ? "bottom-20 right-4 w-72"
-              : "bottom-4 right-4 left-4 sm:left-auto sm:w-96"
-          }`}
+          className={
+            active.viewMode === "expanded"
+              ? "fixed inset-0 z-[95] flex items-center justify-center bg-black/80 p-3 backdrop-blur-md sm:p-6"
+              : active.viewMode === "minimized"
+                ? "fixed bottom-20 right-4 z-[90] w-72 transition-all"
+                : "fixed bottom-4 left-4 right-4 z-[90] transition-all sm:left-auto sm:w-[440px]"
+          }
         >
+          {/* Dedicated always-mounted audio element so voice calls work even when minimized */}
+          <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
           <div
-            className="glass-panel-strong rounded-2xl border p-4 shadow-2xl space-y-3"
+            ref={stageRef}
+            className={`glass-panel-strong flex flex-col gap-3 shadow-2xl ${
+              isFullscreen
+                ? "h-screen max-h-none w-screen max-w-none rounded-none border-0 bg-black p-4"
+                : active.viewMode === "expanded"
+                  ? "h-full max-h-[92vh] w-full max-w-6xl rounded-2xl border p-4 sm:p-5"
+                  : "rounded-2xl border p-4"
+            }`}
             style={{ borderColor: "var(--glass-border-strong)" }}
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex shrink-0 items-center justify-between gap-2">
               <div className="min-w-0">
                 <p className="truncate text-sm font-bold">{active.peerName}</p>
                 <p className="flex items-center gap-1.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
@@ -511,33 +725,126 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                   {active.statusLabel}
                   {active.durationSec > 0 && ` · ${fmtDuration(active.durationSec)}`}
                   {active.statusLabel === "Connected" && ` · ${active.quality}`}
+                  {active.screenSharing && " · Sharing screen"}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setActive((p) => (p ? { ...p, minimized: !p.minimized } : p))}
-                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg hover:bg-[var(--glass-surface-hover)]"
-                aria-label={active.minimized ? "Expand call" : "Minimize call"}
-              >
-                {active.minimized ? <Maximize2 className="h-4 w-4" /> : <Minimize2 className="h-4 w-4" />}
-              </button>
+              <div className="flex items-center gap-1">
+                {active.viewMode !== "minimized" && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActive((p) =>
+                        p ? { ...p, viewMode: p.viewMode === "expanded" ? "compact" : "expanded" } : p
+                      )
+                    }
+                    className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg hover:bg-[var(--glass-surface-hover)]"
+                    aria-label={active.viewMode === "expanded" ? "Shrink call window" : "Enlarge call window"}
+                    title={active.viewMode === "expanded" ? "Shrink (Esc)" : "Enlarge"}
+                  >
+                    {active.viewMode === "expanded" ? (
+                      <Shrink className="h-4 w-4" />
+                    ) : (
+                      <Expand className="h-4 w-4" />
+                    )}
+                  </button>
+                )}
+                {active.viewMode === "expanded" && (
+                  <button
+                    type="button"
+                    onClick={() => void toggleFullscreen()}
+                    className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg hover:bg-[var(--glass-surface-hover)]"
+                    aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+                    title={isFullscreen ? "Exit fullscreen" : "Fullscreen"}
+                  >
+                    {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setActive((p) =>
+                      p
+                        ? { ...p, viewMode: p.viewMode === "minimized" ? "compact" : "minimized" }
+                        : p
+                    )
+                  }
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg hover:bg-[var(--glass-surface-hover)]"
+                  aria-label={active.viewMode === "minimized" ? "Restore call" : "Minimize call"}
+                  title={active.viewMode === "minimized" ? "Restore" : "Minimize"}
+                >
+                  {active.viewMode === "minimized" ? (
+                    <Maximize2 className="h-4 w-4" />
+                  ) : (
+                    <Minimize2 className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
             </div>
 
-            {!active.minimized && (
-              <div className="relative overflow-hidden rounded-xl bg-black/50 aspect-video flex items-center justify-center">
-                <video ref={remoteVideoRef} autoPlay playsInline className="h-full w-full object-cover" />
+            {active.viewMode !== "minimized" && (
+              <div
+                onDoubleClick={() =>
+                  setActive((p) =>
+                    p ? { ...p, viewMode: p.viewMode === "expanded" ? "compact" : "expanded" } : p
+                  )
+                }
+                title="Double-click to enlarge or shrink"
+                className={`relative flex items-center justify-center overflow-hidden rounded-xl bg-black/75 ${
+                  active.viewMode === "expanded" ? "min-h-0 flex-1" : "aspect-video"
+                }`}
+              >
+                {/* Muted visual surface; remote audio plays through dedicated <audio> above.
+                    Use object-contain in expanded mode or screen sharing so text is never cropped. */}
                 <video
-                  ref={localVideoRef}
+                  ref={remoteVideoRef}
                   autoPlay
                   playsInline
                   muted
-                  className="absolute bottom-2 right-2 h-20 w-28 rounded-lg border border-white/25 object-cover"
+                  className={`h-full w-full ${
+                    active.viewMode === "expanded" || active.screenSharing
+                      ? "object-contain"
+                      : "object-cover"
+                  } ${hasRemoteVideo ? "" : "opacity-0"}`}
                 />
+                {!hasRemoteVideo && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-center">
+                    <div
+                      className={`flex items-center justify-center rounded-full border font-bold ${
+                        active.viewMode === "expanded" ? "h-24 w-24 text-3xl" : "h-14 w-14 text-lg"
+                      }`}
+                      style={{
+                        borderColor: "var(--glass-border-strong)",
+                        background: "color-mix(in srgb, var(--accent-500) 20%, transparent)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {active.peerName.slice(0, 1).toUpperCase()}
+                    </div>
+                    <p className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                      {active.statusLabel === "Connected" ? "Voice call connected" : active.statusLabel}
+                    </p>
+                  </div>
+                )}
+                {(active.videoEnabled || active.screenSharing) && (
+                  <video
+                    ref={localVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className={`absolute bottom-3 right-3 rounded-lg border border-white/25 bg-black/70 shadow-lg ${
+                      active.screenSharing ? "object-contain" : "object-cover"
+                    } ${
+                      active.viewMode === "expanded"
+                        ? "h-28 w-44 sm:h-36 sm:w-56"
+                        : "h-20 w-28"
+                    }`}
+                  />
+                )}
               </div>
             )}
 
             {active.direction === "incoming" && active.statusLabel === "Incoming call..." ? (
-              <div className="flex items-center justify-center gap-4">
+              <div className="flex shrink-0 items-center justify-center gap-4">
                 <button
                   type="button"
                   onClick={() => void declineIncoming()}

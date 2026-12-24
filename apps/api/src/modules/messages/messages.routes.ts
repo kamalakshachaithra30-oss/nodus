@@ -11,6 +11,12 @@ import {
   SyncMessagesBatchSchema,
   ToggleReactionSchema,
 } from "@nodus/shared-types";
+import {
+  CACHE_TTL,
+  CacheKeys,
+  invalidateConversationForUsers,
+  RedisCache,
+} from "../../lib/cache.js";
 import { sendSuccess } from "../../lib/http.js";
 import { validate } from "../../middleware/validate.js";
 import type { MessagingStore } from "../../repositories/messaging-store.js";
@@ -21,7 +27,8 @@ const IdParams = z.object({ id: z.string().uuid() });
 export function createMessagesRouter(
   messagingStore: MessagingStore,
   authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
-  getRealtime: () => RealtimeHub | null
+  getRealtime: () => RealtimeHub | null,
+  cache: RedisCache = new RedisCache(null)
 ) {
   const router = Router();
 
@@ -31,11 +38,13 @@ export function createMessagesRouter(
     validate({ query: MessageSearchQuerySchema }),
     async (req, res, next) => {
       try {
-        const messages = await messagingStore.searchMessages(
-          req.auth!.userId,
-          String(req.query.q),
-          req.query.conversationId as string | undefined,
-          Number(req.query.limit ?? 25)
+        const q = String(req.query.q);
+        const conversationId = req.query.conversationId as string | undefined;
+        const limit = Number(req.query.limit ?? 25);
+        const messages = await cache.getOrSet(
+          CacheKeys.messageSearch(req.auth!.userId, conversationId, q, limit),
+          CACHE_TTL.messageSearch,
+          () => messagingStore.searchMessages(req.auth!.userId, q, conversationId, limit)
         );
         sendSuccess(res, { messages });
       } catch (err) {
@@ -46,7 +55,11 @@ export function createMessagesRouter(
 
   router.get("/bookmarks", authenticate, async (req, res, next) => {
     try {
-      const messages = await messagingStore.listBookmarks(req.auth!.userId);
+      const messages = await cache.getOrSet(
+        CacheKeys.bookmarks(req.auth!.userId),
+        CACHE_TTL.bookmarks,
+        () => messagingStore.listBookmarks(req.auth!.userId)
+      );
       sendSuccess(res, { messages });
     } catch (err) {
       next(err);
@@ -66,6 +79,18 @@ export function createMessagesRouter(
           req.body.messages
         );
         const hub = getRealtime();
+        if (notifyQueue.length > 0) {
+          await Promise.all(
+            notifyQueue.map((item) =>
+              invalidateConversationForUsers(
+                cache,
+                item.message.conversationId,
+                item.memberUserIds,
+                { includeMessages: true, includeSearch: true }
+              )
+            )
+          );
+        }
         for (const item of notifyQueue) {
           hub?.emitToUsers(item.memberUserIds, SOCKET_EVENTS.MESSAGE_NEW, {
             message: item.message,
@@ -116,6 +141,12 @@ export function createMessagesRouter(
           req.auth!.userId,
           req.body.body
         );
+        await invalidateConversationForUsers(
+          cache,
+          result.message.conversationId,
+          result.memberUserIds,
+          { includeMessages: true, includePinned: true, includeSearch: true }
+        );
         getRealtime()?.emitToUsers(result.memberUserIds, SOCKET_EVENTS.MESSAGE_UPDATED, {
           message: result.message,
         });
@@ -138,6 +169,14 @@ export function createMessagesRouter(
           req.auth!.userId,
           scope
         );
+        await Promise.all([
+          invalidateConversationForUsers(cache, result.conversationId, result.memberUserIds, {
+            includeMessages: true,
+            includePinned: true,
+            includeSearch: true,
+          }),
+          ...result.memberUserIds.map((uid) => cache.del(CacheKeys.bookmarks(uid))),
+        ]);
         getRealtime()?.emitToUsers(result.memberUserIds, SOCKET_EVENTS.MESSAGE_DELETED, {
           conversationId: result.conversationId,
           messageId: result.messageId,
@@ -165,6 +204,12 @@ export function createMessagesRouter(
         const hub = getRealtime();
         for (const r of results) {
           if (!r.duplicate) {
+            await invalidateConversationForUsers(
+              cache,
+              r.message.conversationId,
+              r.memberUserIds,
+              { includeMessages: true, includeSearch: true }
+            );
             hub?.emitToUsers(r.memberUserIds, SOCKET_EVENTS.MESSAGE_NEW, {
               message: r.message,
             });
@@ -188,6 +233,9 @@ export function createMessagesRouter(
           req.auth!.userId,
           req.body.emoji
         );
+        await invalidateConversationForUsers(cache, result.conversationId, [], {
+          includeMessages: true,
+        });
         getRealtime()?.emitToUsers(result.memberUserIds, SOCKET_EVENTS.MESSAGE_REACTION, {
           conversationId: result.conversationId,
           messageId: result.messageId,
@@ -211,6 +259,10 @@ export function createMessagesRouter(
           req.auth!.userId,
           true
         );
+        await invalidateConversationForUsers(cache, result.conversationId, [], {
+          includeMessages: true,
+          includePinned: true,
+        });
         getRealtime()?.emitToUsers(result.memberUserIds, SOCKET_EVENTS.MESSAGE_PINNED, {
           conversationId: result.conversationId,
           messageId: result.messageId,
@@ -234,6 +286,10 @@ export function createMessagesRouter(
           req.auth!.userId,
           false
         );
+        await invalidateConversationForUsers(cache, result.conversationId, [], {
+          includeMessages: true,
+          includePinned: true,
+        });
         getRealtime()?.emitToUsers(result.memberUserIds, SOCKET_EVENTS.MESSAGE_PINNED, {
           conversationId: result.conversationId,
           messageId: result.messageId,
@@ -259,6 +315,7 @@ export function createMessagesRouter(
           req.body.note,
           req.body.tags
         );
+        await cache.del(CacheKeys.bookmarks(req.auth!.userId));
         sendSuccess(res, { bookmarked });
       } catch (err) {
         next(err);
@@ -277,6 +334,7 @@ export function createMessagesRouter(
           String(req.params.id),
           false
         );
+        await cache.del(CacheKeys.bookmarks(req.auth!.userId));
         sendSuccess(res, { bookmarked });
       } catch (err) {
         next(err);

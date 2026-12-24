@@ -34,6 +34,9 @@ services:
         sync: false
       - key: SUPABASE_JWT_SECRET
         sync: false
+      # Optional Upstash Redis TLS URI (rediss://...) for DB read caching, rate limits & presence
+      - key: REDIS_URL
+        sync: false
       # Free Google Public STUN for 1:1 WebRTC nearby & voice/video calls ($0)
       - key: STUN_URLS
         value: stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302
