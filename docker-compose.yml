@@ -1,0 +1,40 @@
+# Optional local development stack (requires Docker Desktop).
+# Start with: docker compose up -d
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: nodus-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: nodus
+      POSTGRES_USER: nodus
+      POSTGRES_PASSWORD: nodus_dev_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - nodus_pg_data:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nodus -d nodus"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: nodus-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - nodus_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  nodus_pg_data:
+  nodus_redis_data:

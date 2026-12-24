@@ -1,0 +1,9 @@
+{
+  "platforms": ["android", "ios"],
+  "android": {
+    "modules": ["com.nodus.nearby.NodusNearbyModule"]
+  },
+  "ios": {
+    "modules": ["NodusNearbyModule"]
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "nodus-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Nodus — Next-Generation Unified Communication Platform (One Account. One Inbox. One Conversation. Every Connection.)",
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @nodus/api --filter @nodus/web dev",
+    "dev:web": "pnpm --filter @nodus/web dev",
+    "dev:api": "pnpm --filter @nodus/api dev",
+    "build:packages": "pnpm --filter @nodus/shared-types --filter @nodus/protocol build",
+    "build": "pnpm build:packages && pnpm --filter @nodus/api build && pnpm --filter @nodus/web build",
+    "typecheck": "pnpm build:packages && pnpm -r typecheck",
+    "lint": "pnpm -r lint",
+    "test": "pnpm build:packages && pnpm -r test",
+    "clean": "pnpm -r clean"
+  }
+}

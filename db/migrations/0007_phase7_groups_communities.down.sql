@@ -1,0 +1,14 @@
+DROP TABLE IF EXISTS public.event_rsvps CASCADE;
+DROP TABLE IF EXISTS public.group_events CASCADE;
+DROP TABLE IF EXISTS public.poll_votes CASCADE;
+DROP TABLE IF EXISTS public.poll_options CASCADE;
+DROP TABLE IF EXISTS public.polls CASCADE;
+DROP TABLE IF EXISTS public.group_member_key_epochs CASCADE;
+DROP TABLE IF EXISTS public.moderation_actions CASCADE;
+DROP TABLE IF EXISTS public.group_bans CASCADE;
+DROP TABLE IF EXISTS public.group_join_requests CASCADE;
+DROP TABLE IF EXISTS public.group_invitations CASCADE;
+DROP TABLE IF EXISTS public.channels CASCADE;
+DROP TABLE IF EXISTS public.groups CASCADE;
+DROP TABLE IF EXISTS public.community_members CASCADE;
+DROP TABLE IF EXISTS public.communities CASCADE;

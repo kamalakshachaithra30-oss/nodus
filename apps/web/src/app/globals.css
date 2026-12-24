@@ -1,0 +1,300 @@
+@import "tailwindcss";
+
+/* ============================================================================
+   Nodus — "Frosted Lens" Design System Tokens
+   Matches DESIGN_SYSTEM.md (Dark default, Light mode, 6 user accent themes)
+   ============================================================================ */
+
+:root,
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-canvas: #050814;
+  --bg-canvas-elevated: #0b1126;
+
+  --glass-surface: rgba(15, 23, 46, 0.62);
+  --glass-surface-strong: rgba(15, 23, 46, 0.84);
+  --glass-surface-hover: rgba(30, 44, 80, 0.68);
+  --glass-border: rgba(148, 179, 255, 0.14);
+  --glass-border-strong: rgba(148, 179, 255, 0.28);
+  --glass-highlight: rgba(255, 255, 255, 0.07);
+
+  --text-primary: #f1f5ff;
+  --text-secondary: #a2b1d4;
+  --text-muted: #7080a8;
+
+  --bubble-incoming: rgba(24, 34, 62, 0.88);
+  --input-bg: rgba(8, 14, 30, 0.62);
+
+  --shadow-glass-sm: 0 4px 16px -4px rgba(2, 6, 23, 0.42), inset 0 1px 0 var(--glass-highlight);
+  --shadow-glass-md: 0 12px 32px -8px rgba(2, 6, 23, 0.52), inset 0 1px 0 var(--glass-highlight);
+  --shadow-glass-lg: 0 24px 64px -12px rgba(2, 6, 23, 0.65), inset 0 1px 0 var(--glass-highlight);
+
+  --orb-1: rgba(59, 130, 246, 0.22);
+  --orb-2: rgba(139, 92, 246, 0.18);
+  --orb-3: rgba(6, 182, 212, 0.16);
+
+  --color-success: #22c55e;
+  --color-warning: #f59e0b;
+  --color-danger: #ef4444;
+  --color-info: #38bdf8;
+
+  --tx-cloud: #3b82f6;
+  --tx-nearby: #06b6d4;
+  --tx-mesh: #a855f7;
+  --tx-offline: #64748b;
+
+  --blur-sm: 10px;
+  --blur-md: 16px;
+  --blur-lg: 24px;
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-canvas: #f2f5fc;
+  --bg-canvas-elevated: #e5ecf9;
+
+  --glass-surface: rgba(255, 255, 255, 0.72);
+  --glass-surface-strong: rgba(255, 255, 255, 0.90);
+  --glass-surface-hover: rgba(235, 241, 255, 0.85);
+  --glass-border: rgba(30, 58, 138, 0.12);
+  --glass-border-strong: rgba(30, 58, 138, 0.25);
+  --glass-highlight: rgba(255, 255, 255, 0.88);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  --bubble-incoming: rgba(255, 255, 255, 0.94);
+  --input-bg: rgba(255, 255, 255, 0.82);
+
+  --shadow-glass-sm: 0 4px 16px -4px rgba(15, 23, 42, 0.08), inset 0 1px 0 var(--glass-highlight);
+  --shadow-glass-md: 0 12px 32px -8px rgba(15, 23, 42, 0.11), inset 0 1px 0 var(--glass-highlight);
+  --shadow-glass-lg: 0 24px 64px -12px rgba(15, 23, 42, 0.16), inset 0 1px 0 var(--glass-highlight);
+
+  --orb-1: rgba(59, 130, 246, 0.16);
+  --orb-2: rgba(139, 92, 246, 0.13);
+  --orb-3: rgba(6, 182, 212, 0.13);
+}
+
+/* Accent themes */
+:root,
+html[data-accent="cobalt"] {
+  --accent-400: #60a5fa;
+  --accent-500: #3b82f6;
+  --accent-600: #2563eb;
+  --accent-700: #1d4ed8;
+  --accent-companion: #06b6d4;
+}
+
+html[data-accent="violet"] {
+  --accent-400: #a78bfa;
+  --accent-500: #8b5cf6;
+  --accent-600: #7c3aed;
+  --accent-700: #6d28d9;
+  --accent-companion: #ec4899;
+}
+
+html[data-accent="cyan"] {
+  --accent-400: #22d3ee;
+  --accent-500: #06b6d4;
+  --accent-600: #0891b2;
+  --accent-700: #0e7490;
+  --accent-companion: #3b82f6;
+}
+
+html[data-accent="emerald"] {
+  --accent-400: #34d399;
+  --accent-500: #10b981;
+  --accent-600: #059669;
+  --accent-700: #047857;
+  --accent-companion: #06b6d4;
+}
+
+html[data-accent="amber"] {
+  --accent-400: #fbbf24;
+  --accent-500: #f59e0b;
+  --accent-600: #d97706;
+  --accent-700: #b45309;
+  --accent-companion: #f97316;
+}
+
+html[data-accent="rose"] {
+  --accent-400: #fb7185;
+  --accent-500: #f43f5e;
+  --accent-600: #e11d48;
+  --accent-700: #be123c;
+  --accent-companion: #8b5cf6;
+}
+
+@theme inline {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-jakarta), var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, SFMono-Regular, monospace;
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  overflow-x: clip;
+  min-height: 100%;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  font-family: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+}
+
+.font-display {
+  font-family: var(--font-jakarta), var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+}
+
+/* Glass surface utilities */
+.glass-panel {
+  background: var(--glass-surface);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-glass-sm);
+  backdrop-filter: blur(var(--blur-md)) saturate(140%);
+  -webkit-backdrop-filter: blur(var(--blur-md)) saturate(140%);
+}
+
+.glass-panel-strong {
+  background: var(--glass-surface-strong);
+  border: 1px solid var(--glass-border-strong);
+  box-shadow: var(--shadow-glass-md);
+  backdrop-filter: blur(var(--blur-lg)) saturate(150%);
+  -webkit-backdrop-filter: blur(var(--blur-lg)) saturate(150%);
+}
+
+.glass-interactive {
+  transition: background-color 160ms ease, border-color 160ms ease, transform 140ms ease, box-shadow 160ms ease;
+}
+
+.glass-interactive:hover {
+  background: var(--glass-surface-hover);
+  border-color: var(--glass-border-strong);
+}
+
+.accent-glow {
+  box-shadow: 0 0 28px -6px color-mix(in srgb, var(--accent-500) 48%, transparent);
+}
+
+.accent-gradient {
+  background: linear-gradient(135deg, var(--accent-500), var(--accent-companion));
+}
+
+.accent-gradient-text {
+  background: linear-gradient(125deg, var(--accent-400), var(--accent-500), var(--accent-companion));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+@supports not (backdrop-filter: blur(1px)) {
+  .glass-panel,
+  .glass-panel-strong {
+    background: var(--bg-canvas-elevated);
+  }
+}
+
+/* Safe area & keyboard-friendly viewport */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+
+.h-dvh-safe {
+  height: 100dvh;
+}
+
+/* Ambient orb subtle GPU drift */
+@keyframes orbDriftA {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(3%, 4%, 0) scale(1.06); }
+}
+
+@keyframes orbDriftB {
+  0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+  50% { transform: translate3d(-4%, -3%, 0) scale(1.05); }
+}
+
+.animate-orb-a {
+  animation: orbDriftA 22s ease-in-out infinite;
+}
+
+.animate-orb-b {
+  animation: orbDriftB 28s ease-in-out infinite;
+}
+
+/* WhatsApp-style waving three-dot typing indicator */
+@keyframes typingDotWave {
+  0%, 60%, 100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0.45;
+  }
+  30% {
+    transform: translate3d(0, -5px, 0);
+    opacity: 1;
+  }
+}
+
+.typing-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background-color: var(--accent-400);
+  animation: typingDotWave 1.25s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.typing-dot:nth-child(2) {
+  animation-delay: 160ms;
+}
+
+.typing-dot:nth-child(3) {
+  animation-delay: 320ms;
+}
+
+html[data-reduced-motion="true"] .animate-orb-a,
+html[data-reduced-motion="true"] .animate-orb-b,
+html[data-reduced-motion="true"] .typing-dot {
+  animation: none !important;
+  opacity: 0.8;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-orb-a,
+  .animate-orb-b,
+  .typing-dot {
+    animation: none !important;
+    opacity: 0.8;
+  }
+}
+
+/* Crisp focus rings */
+:focus-visible {
+  outline: 2px solid var(--accent-500);
+  outline-offset: 2px;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--glass-border-strong);
+  border-radius: 9999px;
+}

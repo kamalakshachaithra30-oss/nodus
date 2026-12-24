@@ -1,0 +1,48 @@
+# Render Blueprint — Free Tier ($0/month) Backend API & Socket.IO for Nodus
+# Docs: https://render.com/docs/blueprint-spec
+# NOTE: All secret env vars use `sync: false` — enter them in the Render Dashboard.
+#       NEVER commit real secrets to this file!
+
+services:
+  - type: web
+    name: nodus-api
+    runtime: docker
+    plan: free
+    region: singapore # Closest free Render region to India; change to frankfurt/oregon if preferred
+    dockerfilePath: ./apps/api/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/v1/health/live
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "4000"
+      - key: LOG_LEVEL
+        value: info
+      - key: DATABASE_SSL
+        value: "true"
+      - key: DATABASE_SSL_REJECT_UNAUTHORIZED
+        value: "false" # Set to "true" if providing Supabase CA cert via DATABASE_SSL_CA_PATH
+      # Set this to your exact Vercel URL (e.g. https://nodus-web.vercel.app)
+      - key: WEB_ORIGIN
+        sync: false
+      # Supabase PostgreSQL Session Pooler URI (IPv4-compatible)
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      # Free Google Public STUN for 1:1 WebRTC nearby & voice/video calls ($0)
+      - key: STUN_URLS
+        value: stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302
+      # Optional free-tier Google AI Studio Gemini key ($0 rate-limited)
+      - key: AI_DEFAULT_PROVIDER
+        value: gemini
+      - key: GEMINI_MODEL
+        value: gemini-2.0-flash
+      - key: AI_DAILY_REQUEST_LIMIT
+        value: "20"
+      - key: GEMINI_API_KEY
+        sync: false

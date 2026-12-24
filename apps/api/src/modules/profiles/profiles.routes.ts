@@ -1,0 +1,165 @@
+import { Router } from "express";
+import { createClient } from "@supabase/supabase-js";
+import { z } from "zod";
+import {
+  RequestAvatarUploadSchema,
+  UpdateProfileSchema,
+  UsernameSchema,
+} from "@nodus/shared-types";
+import type { Redis } from "ioredis";
+import type { AppEnv } from "../../config/env.js";
+import { AppError } from "../../lib/errors.js";
+import { sendSuccess } from "../../lib/http.js";
+import { createRateLimiter } from "../../middleware/rateLimit.js";
+import { validate } from "../../middleware/validate.js";
+import type { NodusStore } from "../../repositories/store.js";
+
+const CheckUsernameQuery = z.object({
+  username: z.string().trim().min(1).max(40),
+});
+
+export function createProfilesRouter(
+  env: AppEnv,
+  store: NodusStore,
+  redis: Redis | null,
+  authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>
+) {
+  const router = Router();
+  const checkUsernameLimit = createRateLimiter({
+    keyPrefix: "check_username",
+    max: 30,
+    windowMs: 60_000,
+    redis,
+    keyBy: "ip",
+  });
+
+  router.get(
+    "/check-username",
+    checkUsernameLimit,
+    validate({ query: CheckUsernameQuery }),
+    async (req, res, next) => {
+      try {
+        const raw = String(req.query.username ?? "");
+        const parsed = UsernameSchema.safeParse(raw);
+        if (!parsed.success) {
+          sendSuccess(res, {
+            username: raw.toLowerCase(),
+            valid: false,
+            available: false,
+            reason: parsed.error.issues[0]?.message ?? "Invalid username.",
+          });
+          return;
+        }
+        const available = await store.isUsernameAvailable(
+          parsed.data,
+          req.auth?.userId
+        );
+        sendSuccess(res, {
+          username: parsed.data,
+          valid: true,
+          available,
+          reason: available ? null : "That username is already taken.",
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get("/me", authenticate, async (req, res, next) => {
+    try {
+      const profile = await store.getProfileById(req.auth!.userId);
+      if (!profile) {
+        throw new AppError(404, "NOT_FOUND", "Profile not found. Call /auth/bootstrap first.");
+      }
+      const settings = await store.getSettings(req.auth!.userId);
+      sendSuccess(res, {
+        profile: { ...profile, email: req.auth!.email },
+        settings,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch(
+    "/me",
+    authenticate,
+    validate({ body: UpdateProfileSchema }),
+    async (req, res, next) => {
+      try {
+        if (req.body.username) {
+          const available = await store.isUsernameAvailable(
+            req.body.username,
+            req.auth!.userId
+          );
+          if (!available) {
+            throw new AppError(409, "CONFLICT", "That username is already taken.");
+          }
+        }
+        const profile = await store.updateProfile(req.auth!.userId, req.body);
+        sendSuccess(res, { profile: { ...profile, email: req.auth!.email } });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    "/me/avatar/upload-url",
+    authenticate,
+    validate({ body: RequestAvatarUploadSchema }),
+    async (req, res, next) => {
+      try {
+        if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
+          throw new AppError(
+            503,
+            "SERVICE_UNAVAILABLE",
+            "Avatar storage is not configured on this server yet."
+          );
+        }
+
+        const ext =
+          req.body.mimeType === "image/png"
+            ? "png"
+            : req.body.mimeType === "image/webp"
+              ? "webp"
+              : "jpg";
+        const path = `${req.auth!.userId}/avatar-${Date.now()}.${ext}`;
+        const admin = createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
+          auth: { persistSession: false },
+        });
+        const { data, error } = await admin.storage
+          .from(env.STORAGE_AVATAR_BUCKET)
+          .createSignedUploadUrl(path);
+
+        if (error || !data) {
+          throw new AppError(500, "INTERNAL_ERROR", "Failed to create upload URL.");
+        }
+
+        sendSuccess(res, {
+          bucket: env.STORAGE_AVATAR_BUCKET,
+          path: data.path,
+          signedUrl: data.signedUrl,
+          token: data.token,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get("/:idOrUsername", authenticate, async (req, res, next) => {
+    try {
+      const profile = await store.getPublicProfile(String(req.params.idOrUsername));
+      if (!profile) {
+        throw new AppError(404, "NOT_FOUND", "User not found.");
+      }
+      sendSuccess(res, { profile });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  return router;
+}

@@ -1,0 +1,69 @@
+{
+  "expo": {
+    "name": "Nodus",
+    "slug": "nodus",
+    "version": "0.5.0",
+    "orientation": "portrait",
+    "scheme": "nodus",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "backgroundColor": "#070b14",
+    "splash": {
+      "backgroundColor": "#070b14",
+      "resizeMode": "contain"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "app.nodus.mobile",
+      "infoPlist": {
+        "NSBluetoothAlwaysUsageDescription": "Nodus uses Bluetooth to discover nearby devices and verify radio availability when you start a nearby session.",
+        "NSBluetoothPeripheralUsageDescription": "Nodus uses Bluetooth to advertise an anonymous discovery tag when you enable Nearby visibility.",
+        "NSLocalNetworkUsageDescription": "Nodus uses Local Network access to connect directly with nearby paired devices over peer-to-peer Wi-Fi without requiring internet.",
+        "NSBonjourServices": ["_nodus-nearby._tcp"],
+        "NSCameraUsageDescription": "Nodus uses the camera to scan QR pairing codes for trusted device verification."
+      },
+      "entitlements": {
+        "aps-environment": "development"
+      }
+    },
+    "android": {
+      "package": "app.nodus.mobile",
+      "versionCode": 5,
+      "softwareKeyboardLayoutMode": "resize",
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.ACCESS_WIFI_STATE",
+        "android.permission.CHANGE_WIFI_STATE",
+        "android.permission.BLUETOOTH_SCAN",
+        "android.permission.BLUETOOTH_ADVERTISE",
+        "android.permission.BLUETOOTH_CONNECT",
+        "android.permission.NEARBY_WIFI_DEVICES",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
+        "android.permission.CAMERA"
+      ]
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      "expo-sqlite",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Nodus to scan QR codes to pair trusted devices."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#3b82f6"
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

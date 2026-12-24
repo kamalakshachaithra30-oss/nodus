@@ -1,0 +1,226 @@
+import { Router } from "express";
+import { z } from "zod";
+import {
+  CALL_SOCKET_EVENTS,
+  CallActionSchema,
+  CreateGroupCallRoomSchema,
+  InitiateCallSchema,
+  UpdateCallPrivacySchema,
+  type SfuStatusResponse,
+} from "@nodus/shared-types";
+import { AppError } from "../../lib/errors.js";
+import { sendSuccess } from "../../lib/http.js";
+import { validate } from "../../middleware/validate.js";
+import type { RealtimeHub } from "../../realtime/socket-server.js";
+import type { CallsStore } from "../../repositories/calls-store.js";
+
+const IdParams = z.object({ id: z.string().uuid() });
+const HistoryQuery = z.object({
+  conversationId: z.string().uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+});
+
+export function createCallsRouter(
+  callsStore: CallsStore,
+  authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
+  getRealtime: () => RealtimeHub | null
+) {
+  const router = Router();
+
+  router.get("/sfu-status", authenticate, (_req, res) => {
+    const livekitUrl = process.env.LIVEKIT_URL ?? null;
+    const configured = Boolean(
+      livekitUrl && process.env.LIVEKIT_API_KEY && process.env.LIVEKIT_API_SECRET
+    );
+    const status: SfuStatusResponse = {
+      provider: "livekit",
+      configured,
+      url: configured ? livekitUrl : null,
+      e2eeNote:
+        "1:1 WebRTC calls use DTLS-SRTP transport encryption. Group SFU calls require SFrame (RFC 9605) client verification before claiming E2EE.",
+      note: configured
+        ? "LiveKit SFU configured for scalable group voice/video rooms."
+        : "Set LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET to activate scalable group SFU rooms. 1:1 WebRTC calling works directly over STUN/TURN or local LAN.",
+    };
+    sendSuccess(res, status);
+  });
+
+  router.get("/privacy", authenticate, async (req, res, next) => {
+    try {
+      sendSuccess(res, { privacy: await callsStore.getPrivacySettings(req.auth!.userId) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch(
+    "/privacy",
+    authenticate,
+    validate({ body: UpdateCallPrivacySchema }),
+    async (req, res, next) => {
+      try {
+        const privacy = await callsStore.updatePrivacySettings(req.auth!.userId, req.body);
+        sendSuccess(res, { privacy });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get(
+    "/history",
+    authenticate,
+    validate({ query: HistoryQuery }),
+    async (req, res, next) => {
+      try {
+        const calls = await callsStore.listCallHistory(
+          req.auth!.userId,
+          req.query.conversationId ? String(req.query.conversationId) : undefined,
+          req.query.limit ? Number(req.query.limit) : 50
+        );
+        sendSuccess(res, { calls });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.delete(
+    "/history/:id",
+    authenticate,
+    validate({ params: IdParams }),
+    async (req, res, next) => {
+      try {
+        await callsStore.hideCallHistoryEntry(String(req.params.id), req.auth!.userId);
+        sendSuccess(res, { removed: true });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    "/",
+    authenticate,
+    validate({ body: InitiateCallSchema }),
+    async (req, res, next) => {
+      try {
+        const call = await callsStore.initiateCall({
+          conversationId: req.body.conversationId,
+          initiatorUserId: req.auth!.userId,
+          peerUserId: req.body.recipientUserId ?? null,
+          callType: req.body.callType,
+          mediaKind: req.body.mediaKind,
+          route: req.body.route,
+        });
+        if (call.peerUserId) {
+          getRealtime()?.emitToUsers([call.peerUserId], CALL_SOCKET_EVENTS.INVITE, {
+            call,
+            fromUserId: req.auth!.userId,
+          });
+        }
+        sendSuccess(res, { call }, 201);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get("/:id", authenticate, validate({ params: IdParams }), async (req, res, next) => {
+    try {
+      const call = await callsStore.getCall(String(req.params.id), req.auth!.userId);
+      if (!call) throw new AppError(404, "NOT_FOUND", "Call not found.");
+      sendSuccess(res, { call });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const makeTransitionRoute = (
+    path: string,
+    nextState: "ACCEPTED" | "DECLINED" | "ENDED" | "CONNECTED" | "MISSED",
+    event: string
+  ) => {
+    router.post(
+      path,
+      authenticate,
+      validate({ params: IdParams, body: CallActionSchema.optional() }),
+      async (req, res, next) => {
+        try {
+          const call = await callsStore.transitionCallState({
+            callId: String(req.params.id),
+            actorUserId: req.auth!.userId,
+            nextState,
+            endReason: req.body?.reason,
+          });
+          const notify = [call.initiatorUserId, call.peerUserId].filter(
+            (x): x is string => Boolean(x && x !== req.auth!.userId)
+          );
+          getRealtime()?.emitToUsers(notify, event, { call, byUserId: req.auth!.userId });
+          sendSuccess(res, { call });
+        } catch (err) {
+          next(err);
+        }
+      }
+    );
+  };
+
+  makeTransitionRoute("/:id/accept", "ACCEPTED", CALL_SOCKET_EVENTS.ACCEPTED);
+  makeTransitionRoute("/:id/connected", "CONNECTED", CALL_SOCKET_EVENTS.STATE_UPDATED);
+  makeTransitionRoute("/:id/decline", "DECLINED", CALL_SOCKET_EVENTS.REJECTED);
+  makeTransitionRoute("/:id/missed", "MISSED", CALL_SOCKET_EVENTS.TIMEOUT);
+  makeTransitionRoute("/:id/end", "ENDED", CALL_SOCKET_EVENTS.ENDED);
+
+  router.post(
+    "/rooms",
+    authenticate,
+    validate({ body: CreateGroupCallRoomSchema }),
+    async (req, res, next) => {
+      try {
+        const room = await callsStore.createGroupRoom({
+          conversationId: req.body.conversationId,
+          hostUserId: req.auth!.userId,
+          mediaKind: req.body.mediaKind,
+          title: req.body.title ?? "Group Call",
+          locked: req.body.locked,
+        });
+        sendSuccess(res, { room }, 201);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get(
+    "/rooms/:id",
+    authenticate,
+    validate({ params: IdParams }),
+    async (req, res, next) => {
+      try {
+        const rooms = await callsStore.listActiveRoomsForConversation(
+          String(req.params.id),
+          req.auth!.userId
+        );
+        sendSuccess(res, { rooms });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    "/rooms/:id/end",
+    authenticate,
+    validate({ params: IdParams }),
+    async (req, res, next) => {
+      try {
+        await callsStore.endGroupRoom(String(req.params.id), req.auth!.userId);
+        sendSuccess(res, { ended: true });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  return router;
+}

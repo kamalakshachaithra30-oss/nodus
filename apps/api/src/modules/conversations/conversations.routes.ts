@@ -1,0 +1,285 @@
+import { Router } from "express";
+import { z } from "zod";
+import {
+  CreateDirectConversationSchema,
+  ListMessagesQuerySchema,
+  MarkReadSchema,
+  SendMessageSchema,
+  SOCKET_EVENTS,
+  UpdateConversationPrefsSchema,
+} from "@nodus/shared-types";
+import type { Redis } from "ioredis";
+import { AppError } from "../../lib/errors.js";
+import { sendSuccess } from "../../lib/http.js";
+import { createRateLimiter } from "../../middleware/rateLimit.js";
+import { validate } from "../../middleware/validate.js";
+import type { MessagingStore } from "../../repositories/messaging-store.js";
+import type { RealtimeHub } from "../../realtime/socket-server.js";
+
+const IdParams = z.object({ id: z.string().uuid() });
+const ListFilterQuery = z.object({
+  filter: z.enum(["all", "unread", "archived"]).default("all"),
+});
+
+export function createConversationsRouter(
+  messagingStore: MessagingStore,
+  redis: Redis | null,
+  authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
+  getRealtime: () => RealtimeHub | null
+) {
+  const router = Router();
+  const sendLimit = createRateLimiter({
+    keyPrefix: "msg_send_rest",
+    max: 60,
+    windowMs: 60_000,
+    redis,
+    keyBy: "user",
+  });
+
+  router.get(
+    "/",
+    authenticate,
+    validate({ query: ListFilterQuery }),
+    async (req, res, next) => {
+      try {
+        const filter = (req.query.filter as "all" | "unread" | "archived") ?? "all";
+        const conversations = await messagingStore.listConversations(req.auth!.userId, filter);
+        const hub = getRealtime();
+        const enriched = conversations.map((c) =>
+          c.peer
+            ? {
+                ...c,
+                peer: {
+                  ...c.peer,
+                  isOnline:
+                    !c.peer.isBlockedByMe &&
+                    !c.peer.hasBlockedMe &&
+                    (hub?.presence.isOnline(c.peer.id) ?? false),
+                },
+              }
+            : c
+        );
+        sendSuccess(res, { conversations: enriched });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    "/direct",
+    authenticate,
+    validate({ body: CreateDirectConversationSchema }),
+    async (req, res, next) => {
+      try {
+        const conversation = await messagingStore.getOrCreateDirectConversation(
+          req.auth!.userId,
+          req.body.peerUserId
+        );
+        const hub = getRealtime();
+        if (conversation.peer) {
+          conversation.peer.isOnline = hub?.presence.isOnline(conversation.peer.id) ?? false;
+        }
+        sendSuccess(res, { conversation }, 200);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get(
+    "/:id",
+    authenticate,
+    validate({ params: IdParams }),
+    async (req, res, next) => {
+      try {
+        const conversation = await messagingStore.getConversationForUser(
+          String(req.params.id),
+          req.auth!.userId
+        );
+        if (!conversation) {
+          throw new AppError(404, "NOT_FOUND", "Conversation not found.");
+        }
+        const hub = getRealtime();
+        if (conversation.peer) {
+          conversation.peer.isOnline =
+            !conversation.peer.isBlockedByMe &&
+            !conversation.peer.hasBlockedMe &&
+            (hub?.presence.isOnline(conversation.peer.id) ?? false);
+        }
+        sendSuccess(res, { conversation });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.patch(
+    "/:id/preferences",
+    authenticate,
+    validate({ params: IdParams, body: UpdateConversationPrefsSchema }),
+    async (req, res, next) => {
+      try {
+        const conversation = await messagingStore.updateConversationPrefs(
+          String(req.params.id),
+          req.auth!.userId,
+          req.body
+        );
+        sendSuccess(res, { conversation });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    "/:id/read",
+    authenticate,
+    validate({ params: IdParams, body: MarkReadSchema }),
+    async (req, res, next) => {
+      try {
+        const result = await messagingStore.markConversationRead(
+          String(req.params.id),
+          req.auth!.userId,
+          req.auth!.deviceId ?? null,
+          req.body.lastReadMessageId
+        );
+        if (!result.suppressedByPrivacy && result.updatedMessageIds.length > 0) {
+          getRealtime()?.emitToUsers(result.notifyUserIds, SOCKET_EVENTS.RECEIPT_UPDATE, {
+            conversationId: String(req.params.id),
+            messageIds: result.updatedMessageIds,
+            userId: req.auth!.userId,
+            state: "read",
+            transport: "cloud",
+          });
+        }
+        sendSuccess(res, {
+          updatedCount: result.updatedMessageIds.length,
+          suppressedByPrivacy: result.suppressedByPrivacy,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    "/:id/unread",
+    authenticate,
+    validate({ params: IdParams }),
+    async (req, res, next) => {
+      try {
+        const conversation = await messagingStore.updateConversationPrefs(
+          String(req.params.id),
+          req.auth!.userId,
+          { isMarkedUnread: true }
+        );
+        sendSuccess(res, { conversation });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    "/:id/clear",
+    authenticate,
+    validate({ params: IdParams }),
+    async (req, res, next) => {
+      try {
+        await messagingStore.clearConversationHistory(String(req.params.id), req.auth!.userId);
+        sendSuccess(res, { cleared: true });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.delete(
+    "/:id",
+    authenticate,
+    validate({ params: IdParams }),
+    async (req, res, next) => {
+      try {
+        await messagingStore.hideConversationForUser(String(req.params.id), req.auth!.userId);
+        sendSuccess(res, { deleted: true });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get(
+    "/:id/messages",
+    authenticate,
+    validate({ params: IdParams, query: ListMessagesQuerySchema }),
+    async (req, res, next) => {
+      try {
+        const result = await messagingStore.listMessages(
+          String(req.params.id),
+          req.auth!.userId,
+          req.query.before as string | undefined,
+          Number(req.query.limit ?? 40)
+        );
+        sendSuccess(res, { messages: result.messages }, 200, {
+          cursor: result.nextCursor,
+          hasMore: result.hasMore,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.get(
+    "/:id/pinned",
+    authenticate,
+    validate({ params: IdParams }),
+    async (req, res, next) => {
+      try {
+        const messages = await messagingStore.listPinnedMessages(
+          String(req.params.id),
+          req.auth!.userId
+        );
+        sendSuccess(res, { messages });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    "/:id/messages",
+    authenticate,
+    sendLimit,
+    validate({ params: IdParams, body: SendMessageSchema }),
+    async (req, res, next) => {
+      try {
+        const result = await messagingStore.sendMessage(
+          String(req.params.id),
+          req.auth!.userId,
+          req.auth!.deviceId ?? null,
+          req.body
+        );
+        if (!result.duplicate) {
+          getRealtime()?.emitToUsers(result.memberUserIds, SOCKET_EVENTS.MESSAGE_NEW, {
+            message: result.message,
+          });
+          getRealtime()?.emitToUsers(result.memberUserIds, SOCKET_EVENTS.CONVERSATION_UPDATED, {
+            conversationId: String(req.params.id),
+            lastMessage: result.message,
+          });
+        }
+        sendSuccess(
+          res,
+          { message: result.message, duplicate: result.duplicate },
+          result.duplicate ? 200 : 201
+        );
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  return router;
+}

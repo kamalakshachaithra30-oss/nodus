@@ -1,0 +1,10 @@
+DROP TABLE IF EXISTS public.account_deletion_jobs CASCADE;
+DROP TABLE IF EXISTS public.data_export_jobs CASCADE;
+DROP TABLE IF EXISTS public.security_alerts CASCADE;
+DROP TABLE IF EXISTS public.security_events CASCADE;
+DROP TABLE IF EXISTS public.encrypted_backup_metadata CASCADE;
+DROP TABLE IF EXISTS public.key_transparency_records CASCADE;
+DROP TABLE IF EXISTS public.key_verification_records CASCADE;
+DROP TABLE IF EXISTS public.user_recovery_codes CASCADE;
+DROP TABLE IF EXISTS public.user_mfa_methods CASCADE;
+DROP TABLE IF EXISTS public.user_passkeys CASCADE;

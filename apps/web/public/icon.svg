@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1228"/>
+      <stop offset="100%" stop-color="#050814"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="18" y1="18" x2="110" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="50%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <radialGradient id="core" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#E0F7FF"/>
+      <stop offset="60%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="128" height="128" rx="30" fill="url(#bg)"/>
+  <rect x="2" y="2" width="124" height="124" rx="28" stroke="rgba(148,179,255,0.22)" stroke-width="2"/>
+  <path d="M36 90V44C36 35.2 46.8 31 52.8 37.5L75.2 62.5L92 43.8" stroke="url(#ring)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M92 38V84C92 92.8 81.2 97 75.2 90.5L52.8 65.5L36 84.2" stroke="url(#ring)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+  <circle cx="64" cy="64" r="14" fill="url(#core)"/>
+  <circle cx="64" cy="64" r="5.5" fill="#F8FAFC"/>
+</svg>
