@@ -3,6 +3,7 @@ import type {
   CallSessionRecord,
   ContactRecord,
   ConversationSummary,
+  MessageReactionSummary,
   MessageRecord,
   OriginTransport,
   PairedDeviceRecord,
@@ -22,7 +23,7 @@ import type {
 // =============================================================================
 
 const DB_NAME = "nodus_mobile_v1.db";
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 4;
 
 let dbInstance: SQLite.SQLiteDatabase | null = null;
 
@@ -191,6 +192,90 @@ async function migrateDatabase(db: SQLite.SQLiteDatabase): Promise<void> {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (owner_user_id, key)
       );
+
+      PRAGMA user_version = 2;
+    `);
+  }
+
+  if (current < 3) {
+    // Versioned mesh tables strictly scoped by owner_user_id (migrating any legacy unscoped tables)
+    await db.execAsync(`
+      DROP TABLE IF EXISTS mesh_bundles;
+      DROP TABLE IF EXISTS mesh_acks;
+
+      CREATE TABLE IF NOT EXISTS mesh_bundles (
+        owner_user_id TEXT NOT NULL,
+        bundle_id TEXT NOT NULL,
+        original_message_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        is_own_outgoing INTEGER NOT NULL DEFAULT 0,
+        priority TEXT NOT NULL DEFAULT 'normal',
+        hop_count INTEGER NOT NULL DEFAULT 0,
+        max_hops INTEGER NOT NULL DEFAULT 5,
+        remaining_copies INTEGER NOT NULL DEFAULT 1,
+        payload_bytes INTEGER NOT NULL,
+        bundle_json TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (owner_user_id, bundle_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_mesh_bundles_owner_exp
+        ON mesh_bundles (owner_user_id, expires_at_ms);
+      CREATE INDEX IF NOT EXISTS idx_mesh_bundles_owner_msg
+        ON mesh_bundles (owner_user_id, original_message_id);
+
+      CREATE TABLE IF NOT EXISTS mesh_acks (
+        owner_user_id TEXT NOT NULL,
+        ack_id TEXT NOT NULL,
+        bundle_id TEXT NOT NULL,
+        original_message_id TEXT NOT NULL,
+        ack_type TEXT NOT NULL,
+        from_device_tag TEXT NOT NULL,
+        recorded_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (owner_user_id, ack_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS notifications_cache (
+        owner_user_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        is_read INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        json_data TEXT NOT NULL,
+        PRIMARY KEY (owner_user_id, id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_mob_notif_time
+        ON notifications_cache (owner_user_id, created_at DESC);
+
+      PRAGMA user_version = 3;
+    `);
+  }
+
+  if (current < 4) {
+    // Phase 1: Persistent notification deduplication & durable delivery ACK retry queue
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS notified_messages (
+        owner_user_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        notified_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (owner_user_id, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_notified_msgs_time
+        ON notified_messages (owner_user_id, notified_at_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS pending_acks (
+        owner_user_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        transport TEXT NOT NULL DEFAULT 'cloud',
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        next_retry_at_ms INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (owner_user_id, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_pending_acks_due
+        ON pending_acks (owner_user_id, next_retry_at_ms ASC);
 
       PRAGMA user_version = ${SCHEMA_VERSION};
     `);
@@ -621,12 +706,111 @@ export async function searchLocalMessages(
   return matches;
 }
 
+export async function getLocalMessageById(
+  ownerUserId: string,
+  messageId: string
+): Promise<MessageRecord | null> {
+  const db = await getMobileDb();
+  const row = await db.getFirstAsync<{ json_data: string }>(
+    `SELECT json_data FROM messages
+     WHERE owner_user_id = ? AND (id = ? OR client_msg_id = ?)
+     LIMIT 1`,
+    [ownerUserId, messageId, messageId]
+  );
+  return row ? (JSON.parse(row.json_data) as MessageRecord) : null;
+}
+
+export async function updateMessageReactionsLocal(
+  ownerUserId: string,
+  messageId: string,
+  reactions: MessageReactionSummary[]
+): Promise<MessageRecord | null> {
+  const db = await getMobileDb();
+  const row = await db.getFirstAsync<{ client_msg_id: string; json_data: string }>(
+    `SELECT client_msg_id, json_data FROM messages
+     WHERE owner_user_id = ? AND (id = ? OR client_msg_id = ?)
+     LIMIT 1`,
+    [ownerUserId, messageId, messageId]
+  );
+  if (!row) return null;
+  const existing = JSON.parse(row.json_data) as MessageRecord;
+  const updated: MessageRecord = { ...existing, reactions };
+  await db.runAsync(
+    `UPDATE messages SET json_data = ? WHERE owner_user_id = ? AND client_msg_id = ?`,
+    [JSON.stringify(updated), ownerUserId, row.client_msg_id]
+  );
+  return updated;
+}
+
+export async function markMessageDeletedForEveryoneLocal(
+  ownerUserId: string,
+  messageId: string,
+  deletedAtIso = new Date().toISOString()
+): Promise<MessageRecord | null> {
+  const db = await getMobileDb();
+  let updated: MessageRecord | null = null;
+  await db.withTransactionAsync(async () => {
+    const row = await db.getFirstAsync<{ client_msg_id: string; json_data: string }>(
+      `SELECT client_msg_id, json_data FROM messages
+       WHERE owner_user_id = ? AND (id = ? OR client_msg_id = ?)
+       LIMIT 1`,
+      [ownerUserId, messageId, messageId]
+    );
+    if (!row) return;
+    const existing = JSON.parse(row.json_data) as MessageRecord;
+    updated = {
+      ...existing,
+      body: null,
+      deletedForAllAt: deletedAtIso,
+      isPinned: false,
+    };
+    await db.runAsync(
+      `UPDATE messages SET json_data = ? WHERE owner_user_id = ? AND client_msg_id = ?`,
+      [JSON.stringify(updated), ownerUserId, row.client_msg_id]
+    );
+
+    // Keep cached conversation preview accurate when latest message is deleted
+    const convRow = await db.getFirstAsync<{ json_data: string }>(
+      `SELECT json_data FROM conversations WHERE owner_user_id = ? AND id = ?`,
+      [ownerUserId, existing.conversationId]
+    );
+    if (convRow) {
+      const conv = JSON.parse(convRow.json_data) as ConversationSummary;
+      if (
+        conv.lastMessage &&
+        (conv.lastMessage.id === existing.id || conv.lastMessage.id === existing.clientMsgId)
+      ) {
+        const nextConv: ConversationSummary = {
+          ...conv,
+          lastMessage: {
+            ...conv.lastMessage,
+            body: null,
+            deletedForAllAt: deletedAtIso,
+          },
+        };
+        await db.runAsync(
+          `UPDATE conversations SET json_data = ?, updated_at = ?
+           WHERE owner_user_id = ? AND id = ?`,
+          [JSON.stringify(nextConv), Date.now(), ownerUserId, existing.conversationId]
+        );
+      }
+    }
+  });
+  return updated;
+}
+
 export async function deleteLocalMessage(
   ownerUserId: string,
   clientMsgId: string
 ): Promise<void> {
   const db = await getMobileDb();
   await db.withTransactionAsync(async () => {
+    const row = await db.getFirstAsync<{ conversation_id: string; id: string; client_msg_id: string }>(
+      `SELECT conversation_id, id, client_msg_id FROM messages
+       WHERE owner_user_id = ? AND (client_msg_id = ? OR id = ?)
+       LIMIT 1`,
+      [ownerUserId, clientMsgId, clientMsgId]
+    );
     await db.runAsync(
       `DELETE FROM messages WHERE owner_user_id = ? AND (client_msg_id = ? OR id = ?)`,
       [ownerUserId, clientMsgId, clientMsgId]
@@ -635,9 +819,56 @@ export async function deleteLocalMessage(
       `DELETE FROM outbox WHERE owner_user_id = ? AND client_msg_id = ?`,
       [ownerUserId, clientMsgId]
     );
+
+    if (row) {
+      const convRow = await db.getFirstAsync<{ json_data: string }>(
+        `SELECT json_data FROM conversations WHERE owner_user_id = ? AND id = ?`,
+        [ownerUserId, row.conversation_id]
+      );
+      if (convRow) {
+        const conv = JSON.parse(convRow.json_data) as ConversationSummary;
+        if (
+          conv.lastMessage &&
+          (conv.lastMessage.id === row.id || conv.lastMessage.id === row.client_msg_id)
+        ) {
+          const fallback = await db.getFirstAsync<{ json_data: string }>(
+            `SELECT json_data FROM messages
+             WHERE owner_user_id = ? AND conversation_id = ?
+             ORDER BY client_created_at DESC, client_msg_id DESC
+             LIMIT 1`,
+            [ownerUserId, row.conversation_id]
+          );
+          const prevMsg = fallback ? (JSON.parse(fallback.json_data) as MessageRecord) : null;
+          const nextConv: ConversationSummary = {
+            ...conv,
+            lastMessageAt: prevMsg ? prevMsg.clientCreatedAt : conv.lastMessageAt,
+            lastMessage: prevMsg
+              ? {
+                  id: prevMsg.id,
+                  senderId: prevMsg.senderId,
+                  body: prevMsg.deletedForAllAt ? null : prevMsg.body,
+                  messageType: prevMsg.messageType,
+                  deletedForAllAt: prevMsg.deletedForAllAt,
+                  createdAt: prevMsg.createdAt,
+                  deliveryStatus: prevMsg.deliveryStatus,
+                }
+              : null,
+          };
+          await db.runAsync(
+            `UPDATE conversations SET json_data = ?, last_message_at = ?, updated_at = ?
+             WHERE owner_user_id = ? AND id = ?`,
+            [JSON.stringify(nextConv), nextConv.lastMessageAt, Date.now(), ownerUserId, row.conversation_id]
+          );
+        }
+      }
+    }
   });
 }
 
+/**
+ * Loads the NEWEST `limit` messages for a conversation, returned chronologically
+ * (oldest -> newest) so chats with >150 messages never hide recent messages.
+ */
 export async function loadMessages(
   ownerUserId: string,
   conversationId: string,
@@ -645,11 +876,40 @@ export async function loadMessages(
 ): Promise<MessageRecord[]> {
   const db = await getMobileDb();
   const rows = await db.getAllAsync<{ json_data: string }>(
-    `SELECT json_data FROM messages
-     WHERE owner_user_id = ? AND conversation_id = ?
-     ORDER BY client_created_at ASC, client_msg_id ASC
-     LIMIT ?`,
+    `SELECT json_data FROM (
+       SELECT json_data, client_created_at, client_msg_id
+       FROM messages
+       WHERE owner_user_id = ? AND conversation_id = ?
+       ORDER BY client_created_at DESC, client_msg_id DESC
+       LIMIT ?
+     )
+     ORDER BY client_created_at ASC, client_msg_id ASC`,
     [ownerUserId, conversationId, limit]
+  );
+  return rows.map((r) => JSON.parse(r.json_data) as MessageRecord);
+}
+
+/**
+ * Loads an older page of cached messages strictly before `beforeClientCreatedAt`
+ * for infinite scroll-up pagination.
+ */
+export async function loadOlderMessages(
+  ownerUserId: string,
+  conversationId: string,
+  beforeClientCreatedAt: string,
+  limit = 50
+): Promise<MessageRecord[]> {
+  const db = await getMobileDb();
+  const rows = await db.getAllAsync<{ json_data: string }>(
+    `SELECT json_data FROM (
+       SELECT json_data, client_created_at, client_msg_id
+       FROM messages
+       WHERE owner_user_id = ? AND conversation_id = ? AND client_created_at < ?
+       ORDER BY client_created_at DESC, client_msg_id DESC
+       LIMIT ?
+     )
+     ORDER BY client_created_at ASC, client_msg_id ASC`,
+    [ownerUserId, conversationId, beforeClientCreatedAt, limit]
   );
   return rows.map((r) => JSON.parse(r.json_data) as MessageRecord);
 }
@@ -1003,6 +1263,214 @@ export async function pruneDisposableCache(
   });
 }
 
+export interface CachedNotificationRow {
+  id: string;
+  title: string;
+  body: string;
+  isRead?: boolean;
+  createdAt: string;
+}
+
+export async function cacheNotifications(
+  ownerUserId: string,
+  items: CachedNotificationRow[]
+): Promise<void> {
+  if (items.length === 0) return;
+  const db = await getMobileDb();
+  await db.withTransactionAsync(async () => {
+    for (const n of items) {
+      await db.runAsync(
+        `INSERT INTO notifications_cache (owner_user_id, id, title, body, is_read, created_at, json_data)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (owner_user_id, id) DO UPDATE SET
+           title = excluded.title,
+           body = excluded.body,
+           is_read = excluded.is_read,
+           created_at = excluded.created_at,
+           json_data = excluded.json_data`,
+        [ownerUserId, n.id, n.title, n.body, n.isRead ? 1 : 0, n.createdAt, JSON.stringify(n)]
+      );
+    }
+  });
+}
+
+export async function loadCachedNotifications(
+  ownerUserId: string,
+  limit = 100
+): Promise<CachedNotificationRow[]> {
+  const db = await getMobileDb();
+  const rows = await db.getAllAsync<{ json_data: string }>(
+    `SELECT json_data FROM notifications_cache
+     WHERE owner_user_id = ?
+     ORDER BY created_at DESC
+     LIMIT ?`,
+    [ownerUserId, limit]
+  );
+  return rows.map((r) => JSON.parse(r.json_data) as CachedNotificationRow);
+}
+
+export async function markNotificationReadLocal(
+  ownerUserId: string,
+  id: string
+): Promise<void> {
+  const db = await getMobileDb();
+  const row = await db.getFirstAsync<{ json_data: string }>(
+    `SELECT json_data FROM notifications_cache WHERE owner_user_id = ? AND id = ?`,
+    [ownerUserId, id]
+  );
+  if (!row) return;
+  const updated = { ...(JSON.parse(row.json_data) as CachedNotificationRow), isRead: true };
+  await db.runAsync(
+    `UPDATE notifications_cache SET is_read = 1, json_data = ?
+     WHERE owner_user_id = ? AND id = ?`,
+    [JSON.stringify(updated), ownerUserId, id]
+  );
+}
+
+export async function markAllNotificationsReadLocal(ownerUserId: string): Promise<void> {
+  const db = await getMobileDb();
+  const rows = await db.getAllAsync<{ id: string; json_data: string }>(
+    `SELECT id, json_data FROM notifications_cache WHERE owner_user_id = ? AND is_read = 0`,
+    [ownerUserId]
+  );
+  if (rows.length === 0) return;
+  await db.withTransactionAsync(async () => {
+    for (const r of rows) {
+      const updated = { ...(JSON.parse(r.json_data) as CachedNotificationRow), isRead: true };
+      await db.runAsync(
+        `UPDATE notifications_cache SET is_read = 1, json_data = ?
+         WHERE owner_user_id = ? AND id = ?`,
+        [JSON.stringify(updated), ownerUserId, r.id]
+      );
+    }
+  });
+}
+
+export async function hasMessageBeenNotified(
+  ownerUserId: string,
+  messageId: string
+): Promise<boolean> {
+  const db = await getMobileDb();
+  const row = await db.getFirstAsync<{ message_id: string }>(
+    `SELECT message_id FROM notified_messages WHERE owner_user_id = ? AND message_id = ? LIMIT 1`,
+    [ownerUserId, messageId]
+  );
+  return Boolean(row);
+}
+
+/**
+ * Atomically records a message as already notified.
+ * Returns `true` if THIS call is the first time (safe to show notification),
+ * or `false` if already notified via FCM, Socket.IO, or delta sync.
+ */
+export async function claimMessageNotificationSlot(
+  ownerUserId: string,
+  messageId: string,
+  conversationId: string
+): Promise<boolean> {
+  const db = await getMobileDb();
+  const res = await db.runAsync(
+    `INSERT OR IGNORE INTO notified_messages (owner_user_id, message_id, conversation_id, notified_at_ms)
+     VALUES (?, ?, ?, ?)`,
+    [ownerUserId, messageId, conversationId, Date.now()]
+  );
+  // Keep table bounded to last 500 entries per account
+  if (res.changes > 0) {
+    void db
+      .runAsync(
+        `DELETE FROM notified_messages
+         WHERE owner_user_id = ?
+           AND message_id NOT IN (
+             SELECT message_id FROM notified_messages
+             WHERE owner_user_id = ?
+             ORDER BY notified_at_ms DESC
+             LIMIT 500
+           )`,
+        [ownerUserId, ownerUserId]
+      )
+      .catch(() => {});
+  }
+  return res.changes > 0;
+}
+
+export async function enqueuePendingDeliveryAck(
+  ownerUserId: string,
+  messageIds: string[],
+  transport: OriginTransport = "cloud"
+): Promise<void> {
+  if (messageIds.length === 0) return;
+  const db = await getMobileDb();
+  await db.withTransactionAsync(async () => {
+    for (const msgId of messageIds) {
+      if (!msgId) continue;
+      await db.runAsync(
+        `INSERT OR IGNORE INTO pending_acks (owner_user_id, message_id, transport, attempt_count, next_retry_at_ms)
+         VALUES (?, ?, ?, 0, 0)`,
+        [ownerUserId, msgId, transport]
+      );
+    }
+  });
+}
+
+export async function getDuePendingDeliveryAcks(
+  ownerUserId: string,
+  nowMs = Date.now(),
+  limit = 100
+): Promise<Array<{ messageId: string; transport: OriginTransport; attemptCount: number }>> {
+  const db = await getMobileDb();
+  const rows = await db.getAllAsync<{
+    message_id: string;
+    transport: OriginTransport;
+    attempt_count: number;
+  }>(
+    `SELECT message_id, transport, attempt_count FROM pending_acks
+     WHERE owner_user_id = ? AND next_retry_at_ms <= ?
+     ORDER BY next_retry_at_ms ASC
+     LIMIT ?`,
+    [ownerUserId, nowMs, limit]
+  );
+  return rows.map((r) => ({
+    messageId: r.message_id,
+    transport: r.transport,
+    attemptCount: r.attempt_count,
+  }));
+}
+
+export async function removePendingDeliveryAcks(
+  ownerUserId: string,
+  messageIds: string[]
+): Promise<void> {
+  if (messageIds.length === 0) return;
+  const db = await getMobileDb();
+  await db.withTransactionAsync(async () => {
+    for (const msgId of messageIds) {
+      await db.runAsync(
+        `DELETE FROM pending_acks WHERE owner_user_id = ? AND message_id = ?`,
+        [ownerUserId, msgId]
+      );
+    }
+  });
+}
+
+export async function markPendingDeliveryAckRetry(
+  ownerUserId: string,
+  messageIds: string[],
+  nextRetryAtMs: number
+): Promise<void> {
+  if (messageIds.length === 0) return;
+  const db = await getMobileDb();
+  await db.withTransactionAsync(async () => {
+    for (const msgId of messageIds) {
+      await db.runAsync(
+        `UPDATE pending_acks
+         SET attempt_count = attempt_count + 1, next_retry_at_ms = ?
+         WHERE owner_user_id = ? AND message_id = ?`,
+        [nextRetryAtMs, ownerUserId, msgId]
+      );
+    }
+  });
+}
+
 export async function clearUserScope(ownerUserId: string): Promise<void> {
   const db = await getMobileDb();
   await db.withTransactionAsync(async () => {
@@ -1019,6 +1487,11 @@ export async function clearUserScope(ownerUserId: string): Promise<void> {
       "profiles",
       "call_history",
       "cache_meta",
+      "mesh_bundles",
+      "mesh_acks",
+      "notifications_cache",
+      "notified_messages",
+      "pending_acks",
     ]) {
       await db.runAsync(`DELETE FROM ${table} WHERE owner_user_id = ?`, [ownerUserId]);
     }

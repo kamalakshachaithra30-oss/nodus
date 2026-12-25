@@ -21,10 +21,15 @@
   <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" android:maxSdkVersion="32" />
   <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="32" />
 
-  <!-- User-initiated active nearby session foreground service & notification (API 33+/34+) -->
+  <!-- User-initiated active nearby session & incoming call integration -->
+  <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+  <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+  <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+  <uses-permission android:name="android.permission.VIBRATE" />
 
   <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
   <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />
@@ -35,5 +40,45 @@
       android:enabled="true"
       android:exported="false"
       android:foregroundServiceType="connectedDevice" />
+
+    <!-- Self-managed Telecom ConnectionService for Nodus VoIP calls -->
+    <service
+      android:name="com.nodus.nearby.NodusCallConnectionService"
+      android:enabled="true"
+      android:exported="true"
+      android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">
+      <intent-filter>
+        <action android:name="android.telecom.ConnectionService" />
+      </intent-filter>
+    </service>
+
+    <!-- Native FCM handler receiving data-only call_invite & message pushes even when JS is suspended -->
+    <service
+      android:name="com.nodus.nearby.NodusFcmService"
+      android:enabled="true"
+      android:exported="false">
+      <intent-filter android:priority="10">
+        <action android:name="com.google.firebase.MESSAGING_EVENT" />
+      </intent-filter>
+    </service>
+
+    <!-- Lock-screen incoming call Activity -->
+    <activity
+      android:name="com.nodus.nearby.NodusIncomingCallActivity"
+      android:excludeFromRecents="true"
+      android:exported="false"
+      android:launchMode="singleTop"
+      android:screenOrientation="portrait"
+      android:showOnLockScreen="true"
+      android:showWhenLocked="true"
+      android:taskAffinity=""
+      android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+      android:turnScreenOn="true" />
+
+    <!-- Handles Answer / Decline notification buttons -->
+    <receiver
+      android:name="com.nodus.nearby.NodusCallActionReceiver"
+      android:enabled="true"
+      android:exported="false" />
   </application>
 </manifest>

@@ -24,6 +24,10 @@ export interface PushPayload {
   channelId: "nodus_messages" | "nodus_calls" | "nodus_updates";
   data: Record<string, string>;
   sound?: "default" | null;
+  /** Stable dedup/collapse tag (e.g. "msg:<messageId>") so Android/iOS replace duplicates natively. */
+  tag?: string;
+  /** Conversation grouping key (e.g. conversationId) for APNs thread-id. */
+  threadId?: string;
 }
 
 export interface PushNotifier {
@@ -111,14 +115,31 @@ export function createPushNotifier(
     await Promise.all(
       rows.map(async (r) => {
         try {
-          const resp = await fetch(url, {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              message: {
+          const msgType = payload.data.type ?? "";
+          // Use high-priority DATA-ONLY FCM messages on Android for incoming calls and
+          // messages so `NodusFcmService` ALWAYS wakes natively (even when JS is closed)
+          // to post grouped notifications, trigger ConnectionService/full-screen call UI,
+          // and send real zero-wake `/api/v1/messages/delivered` ACKs from Kotlin!
+          const useDataOnlyAndroid = msgType === "call_invite" || msgType === "message";
+          const dataPayload: Record<string, string> = {
+            ...payload.data,
+            title: payload.title,
+            body: payload.body.slice(0, 140),
+            channelId: payload.channelId,
+            ...(payload.tag ? { tag: payload.tag } : {}),
+          };
+
+          const messageBody = useDataOnlyAndroid
+            ? {
+                token: r.token,
+                android: {
+                  priority: "HIGH",
+                  ttl: msgType === "call_invite" ? "45s" : "86400s",
+                  ...(payload.tag ? { collapse_key: payload.tag.slice(0, 64) } : {}),
+                },
+                data: dataPayload,
+              }
+            : {
                 token: r.token,
                 notification: {
                   title: payload.title,
@@ -126,14 +147,35 @@ export function createPushNotifier(
                 },
                 android: {
                   priority: "HIGH",
+                  ...(payload.tag ? { collapse_key: payload.tag.slice(0, 64) } : {}),
                   notification: {
                     channel_id: payload.channelId,
                     sound: payload.sound === null ? undefined : "default",
+                    ...(payload.tag ? { tag: payload.tag.slice(0, 64) } : {}),
                   },
                 },
-                data: payload.data,
-              },
-            }),
+                ...(payload.tag || payload.threadId
+                  ? {
+                      apns: {
+                        ...(payload.tag
+                          ? { headers: { "apns-collapse-id": payload.tag.slice(0, 64) } }
+                          : {}),
+                        ...(payload.threadId
+                          ? { payload: { aps: { "thread-id": payload.threadId } } }
+                          : {}),
+                      },
+                    }
+                  : {}),
+                data: dataPayload,
+              };
+
+          const resp = await fetch(url, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ message: messageBody }),
           });
           if (!resp.ok) {
             const errBody = await resp.text().catch(() => "");
@@ -175,6 +217,7 @@ export function createPushNotifier(
       priority: "high",
       channelId: payload.channelId,
       data: payload.data,
+      ...(payload.tag ? { _displayInForeground: false } : {}),
     }));
 
     for (let i = 0; i < messages.length; i += 100) {

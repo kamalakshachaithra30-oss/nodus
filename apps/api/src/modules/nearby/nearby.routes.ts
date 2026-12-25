@@ -16,7 +16,7 @@ import { createRateLimiter } from "../../middleware/rateLimit.js";
 import { validate } from "../../middleware/validate.js";
 import type { NearbyStore } from "../../repositories/nearby-store.js";
 import type { RealtimeHub } from "../../realtime/socket-server.js";
-import { buildIceConfiguration } from "./ice-config.js";
+import { resolveIceConfiguration } from "./ice-config.js";
 
 const IdParams = z.object({ id: z.string().uuid() });
 
@@ -36,9 +36,13 @@ export function createNearbyRouter(
     keyBy: "user",
   });
 
-  router.get("/ice-servers", authenticate, (req, res) => {
-    const config = buildIceConfiguration(env, req.auth!.userId);
-    sendSuccess(res, config);
+  router.get("/ice-servers", authenticate, async (req, res, next) => {
+    try {
+      const config = await resolveIceConfiguration(env, req.auth!.userId);
+      sendSuccess(res, config);
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.get("/paired-devices", authenticate, async (req, res, next) => {

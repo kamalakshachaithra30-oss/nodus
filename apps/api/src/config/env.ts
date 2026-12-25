@@ -33,10 +33,18 @@ const EnvSchema = z.object({
     .positive()
     .max(500 * 1024 * 1024)
     .default(250 * 1024 * 1024),
-  // Phase 4: Configurable STUN/TURN (short-lived HMAC-SHA1 coturn REST creds)
+  // Phase 4 / Phase 8: Configurable STUN/TURN
+  // Supports:
+  //  - STUN_URLS (comma-separated, e.g. stun:stun.l.google.com:19302)
+  //  - TURN_URLS + TURN_AUTH_SECRET (short-lived HMAC-SHA1 coturn REST creds)
+  //  - TURN_URLS + TURN_USERNAME + TURN_CREDENTIAL (static TURN providers like Metered.ca / ExpressTURN / Cloudflare)
+  //  - TURN_CREDENTIAL_URL (optional backend-only JSON endpoint returning ICE server array, e.g. Metered.ca API URL)
   STUN_URLS: z.string().optional(),
   TURN_URLS: z.string().optional(),
   TURN_AUTH_SECRET: z.string().optional(),
+  TURN_USERNAME: z.string().optional(),
+  TURN_CREDENTIAL: z.string().optional(),
+  TURN_CREDENTIAL_URL: z.string().optional(),
   TURN_CREDENTIAL_TTL_SEC: z.coerce.number().int().min(300).max(86400).default(3600),
   // Optional direct Firebase Cloud Messaging v1 service account JSON (backend-only!)
   FIREBASE_SERVICE_ACCOUNT_JSON: z.string().optional(),

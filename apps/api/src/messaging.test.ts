@@ -708,7 +708,7 @@ describe("@nodus/api Phase 2 real-time private messaging", () => {
     expect(dupAck.duplicate).toBe(true);
     expect(dupAck.message.id).toBe(msgId);
 
-    // 7. True delivery receipt confirmed by Bob's device
+    // 7. True delivery receipt confirmed by Bob's device (Socket + REST batch idempotency)
     const deliveredUpdate = onceEvent<{ messageIds: string[]; state: string }>(
       alice1,
       SOCKET_EVENTS.RECEIPT_UPDATE
@@ -717,6 +717,14 @@ describe("@nodus/api Phase 2 real-time private messaging", () => {
     const dEvt = await deliveredUpdate;
     expect(dEvt.state).toBe("delivered");
     expect(dEvt.messageIds).toContain(msgId);
+
+    // REST batch endpoint validates UUID list and confirms delivery idempotently
+    const batchDelivered = await request(app)
+      .post("/api/v1/messages/delivered")
+      .set("Authorization", "Bearer tok-bob")
+      .send({ messageIds: [msgId], transport: "cloud" });
+    expect(batchDelivered.status).toBe(200);
+    expect(batchDelivered.body.data.count).toBeGreaterThanOrEqual(0);
 
     // 8. Read receipt confirmed by Bob
     const readUpdate = onceEvent<{ messageIds: string[]; state: string }>(

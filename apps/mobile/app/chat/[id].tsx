@@ -6,17 +6,24 @@ import {
   Modal,
   Platform,
   Pressable,
-  Share,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
+import * as Haptics from "expo-haptics";
 import {
   Bookmark,
+  CheckSquare,
+  ChevronDown,
   ChevronLeft,
+  ChevronUp,
+  Copy,
+  Forward,
+  Info,
   MoreVertical,
+  Paperclip,
   Pencil,
   Phone,
   Pin,
@@ -24,7 +31,7 @@ import {
   Reply,
   Search,
   Send,
-  Share2,
+  Smile,
   Trash2,
   Video,
   WifiOff,
@@ -32,8 +39,8 @@ import {
 } from "lucide-react-native";
 import { compareMessagesChronologically } from "@nodus/protocol";
 import type { MessageRecord } from "@nodus/shared-types";
-import { DeliveryTicks } from "@/components/DeliveryTicks";
 import { GradientScreen } from "@/components/GradientScreen";
+import { SwipeableMessageBubble } from "@/components/SwipeableMessageBubble";
 import { TransportPill } from "@/components/TransportPill";
 import { TypingDotsBubble } from "@/components/TypingDotsBubble";
 import { useAuth } from "@/context/AuthContext";
@@ -41,9 +48,16 @@ import { useMobileCalls } from "@/context/CallContext";
 import { useChat } from "@/context/ChatContext";
 import { useNearby } from "@/context/NearbyContext";
 import { useTheme } from "@/context/ThemeContext";
-import { loadDraft, saveDraft, searchLocalMessages } from "@/lib/db/sqlite";
+import { buildTimelineRows, type ChatTimelineRow } from "@/lib/chat-timeline";
+import { copyToClipboard } from "@/lib/clipboard";
+import { loadDraft, saveDraft } from "@/lib/db/sqlite";
 
 const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "🙏"];
+const QUICK_EMOJIS = [
+  "😀", "😂", "😍", "🥰", "😎", "🤔", "😢", "🙏",
+  "👍", "👎", "❤️", "🔥", "🎉", "👏", "✨", "💯",
+  "🤝", "😊", "🙌", "🥳", "😅", "🤩", "🫶", "🚀",
+];
 
 function formatLastSeen(iso?: string | null): string | null {
   if (!iso) return null;
@@ -67,7 +81,9 @@ export default function ChatDetailScreen() {
     typingByConversation,
     getCachedMessagesSync,
     getLocalConversationMessages,
+    loadOlderConversationMessages,
     syncConversationMessages,
+    searchConversationMessagesRemote,
     sendMessage,
     retryMessage,
     removeLocalMessage,
@@ -75,6 +91,7 @@ export default function ChatDetailScreen() {
     editRemoteMessage,
     togglePinMessage,
     toggleBookmarkMessage,
+    forwardMessage,
     deleteRemoteMessage,
     updateConversationPrefs,
     emitTyping,
@@ -95,22 +112,67 @@ export default function ChatDetailScreen() {
   );
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  // Search with highlighting & Prev/Next navigation
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const [searchingRemote, setSearchingRemote] = useState(false);
+
+  // Composer & interactions
   const [replyTo, setReplyTo] = useState<MessageRecord | null>(null);
   const [editingMsg, setEditingMsg] = useState<MessageRecord | null>(null);
   const [selectedMsg, setSelectedMsg] = useState<MessageRecord | null>(null);
+  const [infoMsg, setInfoMsg] = useState<MessageRecord | null>(null);
+  const [forwardMsg, setForwardMsg] = useState<MessageRecord | null>(null);
+  const [forwardTargets, setForwardTargets] = useState<string[]>([]);
   const [chatMenuOpen, setChatMenuOpen] = useState(false);
-  const listRef = useRef<FlatList<MessageRecord>>(null);
+  const [emojiOpen, setEmojiOpen] = useState(false);
+
+  // Multi-select mode
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const selectionMode = selectedIds.size > 0;
+
+  // Pagination & scroll-to-latest
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [hasOlder, setHasOlder] = useState(true);
+  const [showScrollDown, setShowScrollDown] = useState(false);
+  const [newWhileAway, setNewWhileAway] = useState(0);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+
+  // One-shot unread divider snapshot captured when opening the conversation
+  const [unreadSnapshot, setUnreadSnapshot] = useState<{
+    firstMsgId: string | null;
+    count: number;
+  }>({ firstMsgId: null, count: 0 });
+  const unreadCapturedRef = useRef(false);
+
+  const listRef = useRef<FlatList<ChatTimelineRow>>(null);
   const isNearBottomRef = useRef(true);
   const typingStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const typingActiveRef = useRef(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMsg(null), 2000);
+  }, []);
+
+  const flashHighlight = useCallback((msgId: string) => {
+    setHighlightedMsgId(msgId);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => setHighlightedMsgId(null), 1600);
+  }, []);
 
   const connectedNearby = discoveredPeers.some((p) => p.connectionState === "connected");
   const activeConv = useMemo(
     () => conversations.find((c) => c.id === id) ?? null,
     [conversations, id]
   );
+  const isGroup = activeConv?.type === "group" || activeConv?.type === "channel";
   const peerUserId = activeConv?.peer?.id ?? null;
   const displayName = title ?? activeConv?.peer?.displayName ?? activeConv?.title ?? "Conversation";
   const isTyping = Boolean(id && typingByConversation[id]);
@@ -121,6 +183,107 @@ export default function ChatDetailScreen() {
       ? "Online"
       : formatLastSeen(activeConv?.peer?.lastSeenAt) ??
         (activeConv?.peer?.username ? `@${activeConv.peer.username}` : null);
+
+  // Latest pinned message in timeline
+  const pinnedMessage = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m?.isPinned && !m.deletedForAllAt) return m;
+    }
+    return null;
+  }, [messages]);
+
+  const timelineRows = useMemo(
+    () =>
+      buildTimelineRows(messages, {
+        firstUnreadMessageId: unreadSnapshot.firstMsgId,
+        unreadCount: unreadSnapshot.count,
+      }),
+    [messages, unreadSnapshot]
+  );
+
+  // In-chat search match indices within `timelineRows`
+  const searchMatchIndices = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!searchOpen || !q) return [] as Array<{ rowIndex: number; messageId: string }>;
+    const hits: Array<{ rowIndex: number; messageId: string }> = [];
+    timelineRows.forEach((row, rowIndex) => {
+      if (row.kind === "message" && !row.message.deletedForAllAt) {
+        if ((row.message.body ?? "").toLowerCase().includes(q)) {
+          hits.push({ rowIndex, messageId: row.message.id });
+        }
+      }
+    });
+    return hits;
+  }, [searchOpen, searchQuery, timelineRows]);
+
+  const activeSearchMessageId = searchMatchIndices[activeMatchIdx]?.messageId ?? null;
+
+  const scrollToRowIndex = useCallback(
+    (index: number) => {
+      if (index < 0 || index >= timelineRows.length) return;
+      try {
+        listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.4 });
+      } catch {
+        // Fallback when list item isn't measured yet
+      }
+    },
+    [timelineRows.length]
+  );
+
+  const jumpToMessageId = useCallback(
+    (targetId: string) => {
+      const idx = timelineRows.findIndex(
+        (r) => r.kind === "message" && (r.message.id === targetId || r.message.clientMsgId === targetId)
+      );
+      if (idx === -1) {
+        showToast("Original message is older — tap 'Load older messages'");
+        return;
+      }
+      scrollToRowIndex(idx);
+      flashHighlight(targetId);
+    },
+    [timelineRows, scrollToRowIndex, flashHighlight, showToast]
+  );
+
+  // Reset active match when query changes
+  useEffect(() => {
+    if (searchMatchIndices.length > 0) {
+      const lastIdx = searchMatchIndices.length - 1;
+      setActiveMatchIdx(lastIdx);
+      scrollToRowIndex(searchMatchIndices[lastIdx]!.rowIndex);
+    } else {
+      setActiveMatchIdx(0);
+    }
+  }, [searchQuery, searchOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const stepSearchMatch = (delta: -1 | 1) => {
+    if (searchMatchIndices.length === 0) return;
+    const len = searchMatchIndices.length;
+    const next = (activeMatchIdx + delta + len) % len;
+    setActiveMatchIdx(next);
+    scrollToRowIndex(searchMatchIndices[next]!.rowIndex);
+  };
+
+  const handleServerSearch = async () => {
+    if (!id || !searchQuery.trim() || searchingRemote) return;
+    setSearchingRemote(true);
+    try {
+      const remote = await searchConversationMessagesRemote(id, searchQuery.trim());
+      if (remote.length === 0) {
+        showToast("No additional matches on server");
+        return;
+      }
+      setMessages((prev) => {
+        const map = new Map(prev.map((m) => [m.clientMsgId, m]));
+        for (const r of remote) map.set(r.clientMsgId, r);
+        return [...map.values()].sort(compareMessagesChronologically);
+      });
+      showToast(`Loaded ${remote.length} match(es)`);
+    } finally {
+      setSearchingRemote(false);
+    }
+  };
 
   const mergeMessage = useCallback((incoming: MessageRecord) => {
     setMessages((prev) => {
@@ -140,15 +303,21 @@ export default function ChatDetailScreen() {
 
   const reload = useCallback(async () => {
     if (!id) return;
-    // 1. Instant local SQLite render (zero network wait)
     const cached = await getLocalConversationMessages(id);
     if (cached.length > 0) {
       setMessages(cached.sort(compareMessagesChronologically));
+      if (!unreadCapturedRef.current && (activeConv?.unreadCount ?? 0) > 0 && user?.id) {
+        unreadCapturedRef.current = true;
+        const incoming = cached.filter((m) => m.senderId !== user.id);
+        const target = incoming[Math.max(0, incoming.length - (activeConv?.unreadCount ?? 0))];
+        if (target) {
+          setUnreadSnapshot({ firstMsgId: target.id, count: activeConv?.unreadCount ?? 1 });
+        }
+      }
     }
-    // 2. Silent background cloud delta refresh into SQLite
     const fresh = await syncConversationMessages(id);
     setMessages(fresh.sort(compareMessagesChronologically));
-  }, [id, getLocalConversationMessages, syncConversationMessages]);
+  }, [id, getLocalConversationMessages, syncConversationMessages, activeConv?.unreadCount, user?.id]);
 
   useEffect(() => {
     if (!id) return;
@@ -158,12 +327,26 @@ export default function ChatDetailScreen() {
 
     const unsubscribe = subscribeToConversation(id, (ev) => {
       if (ev.type === "message_upsert") {
-        mergeMessage(ev.message);
+        let isBrandNew = false;
+        setMessages((prev) => {
+          const exists = prev.some(
+            (m) => m.clientMsgId === ev.message.clientMsgId || m.id === ev.message.id
+          );
+          if (!exists) isBrandNew = true;
+          const idx = prev.findIndex(
+            (m) => m.clientMsgId === ev.message.clientMsgId || m.id === ev.message.id
+          );
+          const next = idx >= 0 ? [...prev] : [...prev, ev.message];
+          if (idx >= 0) next[idx] = ev.message;
+          return next.sort(compareMessagesChronologically);
+        });
         if (ev.message.senderId !== user?.id) {
           markConversationRead(id, ev.message.id);
         }
         if (isNearBottomRef.current) {
           setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 40);
+        } else if (isBrandNew && ev.message.senderId !== user?.id) {
+          setNewWhileAway((n) => n + 1);
         }
       } else if (ev.type === "message_deleted") {
         if (ev.scope === "me") {
@@ -182,9 +365,11 @@ export default function ChatDetailScreen() {
         }
       } else if (ev.type === "message_reaction") {
         setMessages((prev) =>
-          prev.map((m) =>
-            m.id === ev.messageId ? { ...m, reactions: ev.reactions } : m
-          )
+          prev.map((m) => (m.id === ev.messageId ? { ...m, reactions: ev.reactions } : m))
+        );
+      } else if (ev.type === "message_pinned") {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === ev.messageId ? { ...m, isPinned: ev.isPinned } : m))
         );
       }
     });
@@ -197,6 +382,8 @@ export default function ChatDetailScreen() {
 
     return () => {
       if (typingStopTimerRef.current) clearTimeout(typingStopTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       if (typingActiveRef.current) emitTyping(id, false);
       unsubscribe();
       leaveConversation(id);
@@ -210,19 +397,28 @@ export default function ChatDetailScreen() {
     emitTyping,
     markConversationRead,
     subscribeToConversation,
-    mergeMessage,
   ]);
 
-  const [searchMatches, setSearchMatches] = useState<MessageRecord[] | null>(null);
-  useEffect(() => {
-    if (!searchOpen || !searchQuery.trim() || !user || !id) {
-      setSearchMatches(null);
-      return;
+  const handleLoadOlder = useCallback(async () => {
+    if (!id || loadingOlder || messages.length === 0) return;
+    setLoadingOlder(true);
+    try {
+      const oldest = messages[0];
+      if (!oldest) return;
+      const older = await loadOlderConversationMessages(id, oldest.clientCreatedAt);
+      if (older.length === 0) {
+        setHasOlder(false);
+        return;
+      }
+      setMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.clientMsgId));
+        const merged = [...older.filter((m) => !seen.has(m.clientMsgId)), ...prev];
+        return merged.sort(compareMessagesChronologically);
+      });
+    } finally {
+      setLoadingOlder(false);
     }
-    void searchLocalMessages(user.id, searchQuery, id).then(setSearchMatches);
-  }, [searchOpen, searchQuery, user, id]);
-
-  const displayedMessages = searchMatches ?? messages;
+  }, [id, loadingOlder, messages, loadOlderConversationMessages]);
 
   const handleChangeText = (value: string) => {
     setText(value);
@@ -269,6 +465,7 @@ export default function ChatDetailScreen() {
     setSending(true);
     setText("");
     setReplyTo(null);
+    setEmojiOpen(false);
     if (user) void saveDraft(user.id, id, "");
     try {
       const created = await sendMessage(id, trimmed, activeReplyId);
@@ -299,7 +496,194 @@ export default function ChatDetailScreen() {
     });
   };
 
+  const toggleSelect = useCallback((msg: MessageRecord) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(msg.id)) next.delete(msg.id);
+      else next.add(msg.id);
+      return next;
+    });
+  }, []);
+
+  const handleBubblePress = useCallback(
+    (msg: MessageRecord) => {
+      if (selectionMode) {
+        toggleSelect(msg);
+        return;
+      }
+      if (
+        msg.senderId === user?.id &&
+        (msg.deliveryStatus === "failed" || msg.deliveryStatus === "waiting_connection")
+      ) {
+        setSelectedMsg(msg);
+      }
+    },
+    [selectionMode, toggleSelect, user?.id]
+  );
+
+  const handleBubbleLongPress = useCallback(
+    (msg: MessageRecord) => {
+      if (selectionMode) {
+        toggleSelect(msg);
+        return;
+      }
+      setSelectedMsg(msg);
+    },
+    [selectionMode, toggleSelect]
+  );
+
+  const handleSwipeReply = useCallback((msg: MessageRecord) => {
+    setEditingMsg(null);
+    setReplyTo(msg);
+  }, []);
+
+  const handleCopyText = useCallback(
+    async (txt: string) => {
+      const mode = await copyToClipboard(txt);
+      if (mode === "clipboard") {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        showToast("Copied to clipboard");
+      } else if (mode === "shared") {
+        showToast("Opened share sheet");
+      }
+    },
+    [showToast]
+  );
+
+  const handleCopySelected = async () => {
+    const selectedTexts = messages
+      .filter((m) => selectedIds.has(m.id) && !m.deletedForAllAt && m.body)
+      .map((m) => m.body!)
+      .join("\n");
+    if (!selectedTexts) return;
+    await handleCopyText(selectedTexts);
+    setSelectedIds(new Set());
+  };
+
+  const handleDeleteSelectedForMe = () => {
+    const ids = [...selectedIds];
+    Alert.alert(
+      `Delete ${ids.length} message(s) for you?`,
+      "They will only be removed from your device.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete for me",
+          style: "destructive",
+          onPress: () => {
+            if (id) {
+              for (const mid of ids) {
+                void deleteRemoteMessage(id, mid, "me");
+              }
+            }
+            setSelectedIds(new Set());
+          },
+        },
+      ]
+    );
+  };
+
+  const handleConfirmDelete = (target: MessageRecord, scope: "me" | "everyone") => {
+    Alert.alert(
+      scope === "everyone" ? "Delete for everyone?" : "Delete for you?",
+      scope === "everyone"
+        ? "This message will be replaced with a deletion placeholder for all participants."
+        : "This message will only be removed from your device.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: () => {
+            if (id) void deleteRemoteMessage(id, target.id, scope);
+          },
+        },
+      ]
+    );
+  };
+
+  const handleReactionPress = useCallback(
+    (msgId: string, emoji: string) => {
+      if (id) void reactToMessage(id, msgId, emoji);
+    },
+    [id, reactToMessage]
+  );
+
   const selectedIsOwn = Boolean(selectedMsg && selectedMsg.senderId === user?.id);
+
+  const renderTimelineItem = useCallback(
+    ({ item }: { item: ChatTimelineRow }) => {
+      if (item.kind === "date") {
+        return (
+          <View style={styles.datePillWrap}>
+            <View
+              style={[
+                styles.datePill,
+                { backgroundColor: tokens.glassStrong, borderColor: tokens.glassBorder },
+              ]}
+            >
+              <Text style={[styles.datePillText, { color: tokens.textSecondary }]}>
+                {item.label}
+              </Text>
+            </View>
+          </View>
+        );
+      }
+      if (item.kind === "unread_divider") {
+        return (
+          <View style={styles.unreadDividerWrap}>
+            <View style={[styles.unreadDividerLine, { backgroundColor: tokens.accent.main }]} />
+            <Text style={[styles.unreadDividerText, { color: tokens.accent.main }]}>
+              {item.count === 1 ? "1 unread message" : `${item.count} unread messages`}
+            </Text>
+            <View style={[styles.unreadDividerLine, { backgroundColor: tokens.accent.main }]} />
+          </View>
+        );
+      }
+      const msg = item.message;
+      return (
+        <SwipeableMessageBubble
+          message={msg}
+          isOwn={msg.senderId === user?.id}
+          isGroup={isGroup}
+          senderLabel={
+            isGroup && msg.senderId !== user?.id
+              ? msg.replyPreview?.senderName ?? "Member"
+              : null
+          }
+          isGroupedWithPrev={item.isGroupedWithPrev}
+          isGroupedWithNext={item.isGroupedWithNext}
+          isHighlighted={highlightedMsgId === msg.id || highlightedMsgId === msg.clientMsgId}
+          isSelected={selectedIds.has(msg.id)}
+          selectionMode={selectionMode}
+          searchQuery={searchOpen ? searchQuery : ""}
+          isActiveSearchMatch={activeSearchMessageId === msg.id}
+          tokens={tokens}
+          onSwipeReply={handleSwipeReply}
+          onPress={handleBubblePress}
+          onLongPress={handleBubbleLongPress}
+          onPressReplyPreview={jumpToMessageId}
+          onPressReaction={handleReactionPress}
+        />
+      );
+    },
+    [
+      tokens,
+      user?.id,
+      isGroup,
+      highlightedMsgId,
+      selectedIds,
+      selectionMode,
+      searchOpen,
+      searchQuery,
+      activeSearchMessageId,
+      handleSwipeReply,
+      handleBubblePress,
+      handleBubbleLongPress,
+      jumpToMessageId,
+      handleReactionPress,
+    ]
+  );
 
   return (
     <GradientScreen>
@@ -307,73 +691,98 @@ export default function ChatDetailScreen() {
         style={styles.flex}
         behavior={Platform.OS === "ios" ? "padding" : "height"}
       >
-        <View
-          style={[
-            styles.header,
-            { borderBottomColor: tokens.glassBorder, backgroundColor: tokens.glassStrong },
-          ]}
-        >
-          <Pressable onPress={() => router.back()} style={styles.iconBtn}>
-            <ChevronLeft size={22} color={tokens.textPrimary} />
-          </Pressable>
-          <View style={styles.headerMeta}>
-            <Text style={[styles.headerTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
-              {displayName}
-            </Text>
-            {statusSubtitle && (
-              <View style={styles.headerStatusRow}>
-                {isPeerOnline && !isTyping && <View style={styles.headerOnlineDot} />}
-                <Text
-                  style={[
-                    styles.headerStatus,
-                    {
-                      color: isTyping
-                        ? tokens.accent.main
-                        : isPeerOnline
-                          ? "#22c55e"
-                          : tokens.textMuted,
-                    },
-                  ]}
-                  numberOfLines={1}
-                >
-                  {statusSubtitle}
-                </Text>
-              </View>
-            )}
-          </View>
-          {peerUserId && (
-            <>
-              <Pressable onPress={() => handleCall("audio")} style={styles.iconBtn} hitSlop={6}>
-                <Phone size={18} color={tokens.accent.main} />
-              </Pressable>
-              <Pressable onPress={() => handleCall("video")} style={styles.iconBtn} hitSlop={6}>
-                <Video size={19} color={tokens.accent.main} />
-              </Pressable>
-            </>
-          )}
-          <Pressable
-            onPress={() => {
-              setSearchOpen((v) => !v);
-              setSearchQuery("");
-            }}
-            style={styles.iconBtn}
-            hitSlop={6}
+        {/* Header or Multi-Select Toolbar */}
+        {selectionMode ? (
+          <View
+            style={[
+              styles.header,
+              { borderBottomColor: tokens.glassBorder, backgroundColor: tokens.glassStrong },
+            ]}
           >
-            {searchOpen ? (
-              <X size={18} color={tokens.textPrimary} />
-            ) : (
-              <Search size={18} color={tokens.textSecondary} />
+            <Pressable onPress={() => setSelectedIds(new Set())} style={styles.iconBtn}>
+              <X size={20} color={tokens.textPrimary} />
+            </Pressable>
+            <Text style={[styles.headerTitle, { color: tokens.textPrimary, flex: 1 }]}>
+              {selectedIds.size} selected
+            </Text>
+            <Pressable onPress={() => void handleCopySelected()} style={styles.iconBtn} hitSlop={6}>
+              <Copy size={18} color={tokens.accent.main} />
+            </Pressable>
+            <Pressable onPress={handleDeleteSelectedForMe} style={styles.iconBtn} hitSlop={6}>
+              <Trash2 size={18} color={tokens.danger} />
+            </Pressable>
+          </View>
+        ) : (
+          <View
+            style={[
+              styles.header,
+              { borderBottomColor: tokens.glassBorder, backgroundColor: tokens.glassStrong },
+            ]}
+          >
+            <Pressable onPress={() => router.back()} style={styles.iconBtn}>
+              <ChevronLeft size={22} color={tokens.textPrimary} />
+            </Pressable>
+            <View style={styles.headerMeta}>
+              <Text style={[styles.headerTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
+                {displayName}
+              </Text>
+              {statusSubtitle && (
+                <View style={styles.headerStatusRow}>
+                  {isPeerOnline && !isTyping && <View style={styles.headerOnlineDot} />}
+                  <Text
+                    style={[
+                      styles.headerStatus,
+                      {
+                        color: isTyping
+                          ? tokens.accent.main
+                          : isPeerOnline
+                            ? "#22c55e"
+                            : tokens.textMuted,
+                      },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {statusSubtitle}
+                  </Text>
+                </View>
+              )}
+            </View>
+            {peerUserId && (
+              <>
+                <Pressable onPress={() => handleCall("audio")} style={styles.iconBtn} hitSlop={6}>
+                  <Phone size={18} color={tokens.accent.main} />
+                </Pressable>
+                <Pressable onPress={() => handleCall("video")} style={styles.iconBtn} hitSlop={6}>
+                  <Video size={19} color={tokens.accent.main} />
+                </Pressable>
+              </>
             )}
-          </Pressable>
-          <TransportPill
-            mode={connectedNearby ? "nearby" : socketConnected ? "cloud" : "offline"}
-            label={connectedNearby ? "Nearby" : socketConnected ? "Cloud" : "Offline"}
-          />
-          <Pressable onPress={() => setChatMenuOpen(true)} style={styles.iconBtn} hitSlop={6}>
-            <MoreVertical size={18} color={tokens.textSecondary} />
-          </Pressable>
-        </View>
+            <Pressable
+              onPress={() => {
+                setSearchOpen((v) => !v);
+                setSearchQuery("");
+                setActiveMatchIdx(0);
+              }}
+              style={styles.iconBtn}
+              hitSlop={6}
+            >
+              {searchOpen ? (
+                <X size={18} color={tokens.textPrimary} />
+              ) : (
+                <Search size={18} color={tokens.textSecondary} />
+              )}
+            </Pressable>
+            <TransportPill
+              mode={connectedNearby ? "nearby" : socketConnected ? "cloud" : "offline"}
+              label={connectedNearby ? "Nearby" : socketConnected ? "Cloud" : "Offline"}
+            />
+            <Pressable onPress={() => setChatMenuOpen(true)} style={styles.iconBtn} hitSlop={6}>
+              <MoreVertical size={18} color={tokens.textSecondary} />
+            </Pressable>
+          </View>
+        )}
 
+        {/* In-chat Search Bar with Prev/Next & Server History Search */}
         {searchOpen && (
           <View
             style={[
@@ -383,16 +792,70 @@ export default function ChatDetailScreen() {
           >
             <Search size={15} color={tokens.textMuted} />
             <TextInput
-              placeholder="Search local messages..."
+              placeholder="Search in conversation..."
               placeholderTextColor={tokens.textMuted}
               value={searchQuery}
               onChangeText={setSearchQuery}
               autoFocus
+              returnKeyType="search"
+              onSubmitEditing={() => void handleServerSearch()}
               style={[styles.searchInput, { color: tokens.textPrimary }]}
             />
+            {searchQuery.trim().length > 0 && (
+              <>
+                <Text style={[styles.matchCount, { color: tokens.textMuted }]}>
+                  {searchMatchIndices.length > 0
+                    ? `${activeMatchIdx + 1}/${searchMatchIndices.length}`
+                    : "0/0"}
+                </Text>
+                <Pressable onPress={() => stepSearchMatch(-1)} hitSlop={6} style={styles.iconBtn}>
+                  <ChevronUp size={16} color={tokens.textPrimary} />
+                </Pressable>
+                <Pressable onPress={() => stepSearchMatch(1)} hitSlop={6} style={styles.iconBtn}>
+                  <ChevronDown size={16} color={tokens.textPrimary} />
+                </Pressable>
+                <Pressable onPress={() => void handleServerSearch()} hitSlop={6}>
+                  <Text style={[styles.serverSearchBtn, { color: tokens.accent.main }]}>
+                    {searchingRemote ? "..." : "Server"}
+                  </Text>
+                </Pressable>
+              </>
+            )}
           </View>
         )}
 
+        {/* Pinned Message Banner */}
+        {pinnedMessage && !searchOpen && (
+          <View
+            style={[
+              styles.pinnedBanner,
+              { borderBottomColor: tokens.glassBorder, backgroundColor: tokens.glassStrong },
+            ]}
+          >
+            <Pin size={14} color={tokens.accent.main} />
+            <Pressable
+              style={{ flex: 1 }}
+              onPress={() => jumpToMessageId(pinnedMessage.id)}
+            >
+              <Text style={[styles.pinnedLabel, { color: tokens.accent.main }]}>
+                Pinned message
+              </Text>
+              <Text style={[styles.pinnedPreview, { color: tokens.textSecondary }]} numberOfLines={1}>
+                {pinnedMessage.body ?? "Message"}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                if (id) void togglePinMessage(id, pinnedMessage.id, false).catch(() => {});
+              }}
+              hitSlop={8}
+            >
+              <X size={15} color={tokens.textMuted} />
+            </Pressable>
+          </View>
+        )}
+
+        {/* Offline / Pending Outbox Sync Banner */}
         {(!socketConnected || pendingOutboxCount > 0) && (
           <Pressable
             onPress={() => void syncNow()}
@@ -414,161 +877,101 @@ export default function ChatDetailScreen() {
           </Pressable>
         )}
 
-        <FlatList
-          ref={listRef}
-          data={displayedMessages}
-          keyExtractor={(item) => item.clientMsgId}
-          contentContainerStyle={styles.list}
-          onScroll={(e) => {
-            const { layoutMeasurement, contentOffset, contentSize } = e.nativeEvent;
-            isNearBottomRef.current =
-              layoutMeasurement.height + contentOffset.y >= contentSize.height - 96;
-          }}
-          scrollEventThrottle={100}
-          ListFooterComponent={isTyping && !searchOpen ? <TypingDotsBubble /> : null}
-          renderItem={({ item }) => {
-            const isOwn = item.senderId === user?.id;
-            const isDeleted = Boolean(item.deletedForAllAt);
-            const isRetryable =
-              isOwn &&
-              (item.deliveryStatus === "failed" ||
-                item.deliveryStatus === "waiting_connection");
-            return (
-              <View style={[styles.msgWrap, { alignItems: isOwn ? "flex-end" : "flex-start" }]}>
+        {/* Virtualized Timeline */}
+        <View style={styles.flex}>
+          <FlatList
+            ref={listRef}
+            data={timelineRows}
+            keyExtractor={(item) => item.key}
+            renderItem={renderTimelineItem}
+            contentContainerStyle={styles.list}
+            initialNumToRender={20}
+            maxToRenderPerBatch={15}
+            windowSize={11}
+            removeClippedSubviews={Platform.OS === "android"}
+            maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+            onScrollToIndexFailed={({ index }) => {
+              listRef.current?.scrollToOffset({ offset: Math.max(0, index * 64), animated: true });
+            }}
+            onScroll={(e) => {
+              const { layoutMeasurement, contentOffset, contentSize } = e.nativeEvent;
+              const nearBottom =
+                layoutMeasurement.height + contentOffset.y >= contentSize.height - 96;
+              isNearBottomRef.current = nearBottom;
+              setShowScrollDown(!nearBottom && timelineRows.length > 10);
+              if (nearBottom) setNewWhileAway(0);
+            }}
+            scrollEventThrottle={100}
+            ListHeaderComponent={
+              !searchOpen && hasOlder && messages.length >= 50 ? (
                 <Pressable
-                  onPress={isRetryable ? () => setSelectedMsg(item) : undefined}
-                  onLongPress={() => setSelectedMsg(item)}
+                  onPress={() => void handleLoadOlder()}
+                  disabled={loadingOlder}
                   style={[
-                    styles.bubble,
-                    isOwn
-                      ? {
-                          backgroundColor: isDeleted
-                            ? tokens.inputBg
-                            : item.deliveryStatus === "failed"
-                              ? "#b91c1c"
-                              : tokens.accent.main,
-                          borderBottomRightRadius: 6,
-                        }
-                      : {
-                          backgroundColor: isDeleted ? tokens.inputBg : tokens.bubbleIncoming,
-                          borderColor: tokens.glassBorder,
-                          borderWidth: 1,
-                          borderBottomLeftRadius: 6,
-                        },
+                    styles.loadOlderBtn,
+                    { backgroundColor: tokens.inputBg, borderColor: tokens.glassBorder },
                   ]}
                 >
-                  {item.replyPreview && !isDeleted && (
-                    <View
-                      style={[
-                        styles.replyQuote,
-                        {
-                          borderLeftColor: isOwn ? "rgba(255,255,255,0.75)" : tokens.accent.main,
-                          backgroundColor: isOwn ? "rgba(255,255,255,0.14)" : tokens.inputBg,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.replyAuthor,
-                          { color: isOwn ? "#fff" : tokens.accent.main },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {item.replyPreview.senderName}
-                      </Text>
-                      <Text
-                        style={[
-                          styles.replyText,
-                          { color: isOwn ? "rgba(255,255,255,0.85)" : tokens.textSecondary },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {item.replyPreview.isDeleted ? "Deleted message" : item.replyPreview.body}
-                      </Text>
-                    </View>
-                  )}
-
-                  <Text
-                    style={[
-                      styles.body,
-                      {
-                        color: isDeleted
-                          ? tokens.textMuted
-                          : isOwn
-                            ? "#fff"
-                            : tokens.textPrimary,
-                        fontStyle: isDeleted ? "italic" : "normal",
-                      },
-                    ]}
-                  >
-                    {isDeleted ? "This message was deleted." : item.body}
+                  <Text style={[styles.loadOlderText, { color: tokens.accent.main }]}>
+                    {loadingOlder ? "Loading..." : "Load older messages"}
                   </Text>
-                  <View style={styles.metaRow}>
-                    {item.isPinned && !isDeleted && (
-                      <Pin size={10} color={isOwn ? "rgba(255,255,255,0.8)" : tokens.textMuted} />
-                    )}
-                    {item.isBookmarked && !isDeleted && (
-                      <Bookmark size={10} color={isOwn ? "rgba(255,255,255,0.8)" : tokens.accent.main} />
-                    )}
-                    {item.editedAt && !isDeleted && (
-                      <Text
-                        style={[
-                          styles.time,
-                          { color: isOwn ? "rgba(255,255,255,0.75)" : tokens.textMuted },
-                        ]}
-                      >
-                        edited
-                      </Text>
-                    )}
-                    {item.deliveryStatus === "failed" && (
-                      <Text style={styles.retryTag}>Tap to retry</Text>
-                    )}
-                    <Text
-                      style={[
-                        styles.time,
-                        { color: isOwn && !isDeleted ? "rgba(255,255,255,0.75)" : tokens.textMuted },
-                      ]}
-                    >
-                      {new Date(item.clientCreatedAt).toLocaleTimeString([], {
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })}
-                    </Text>
-                    {isOwn && !isDeleted && (
-                      <DeliveryTicks
-                        status={item.deliveryStatus}
-                        readColor="#bae6fd"
-                      />
-                    )}
-                  </View>
                 </Pressable>
+              ) : null
+            }
+            ListFooterComponent={isTyping && !searchOpen ? <TypingDotsBubble /> : null}
+          />
 
-                {item.reactions.length > 0 && (
-                  <View style={styles.reactionRow}>
-                    {item.reactions.map((r) => (
-                      <Pressable
-                        key={r.emoji}
-                        onPress={() => id && void reactToMessage(id, item.id, r.emoji)}
-                        style={[
-                          styles.reactionPill,
-                          {
-                            backgroundColor: r.reactedByMe ? tokens.accent.soft : tokens.glassStrong,
-                            borderColor: r.reactedByMe ? tokens.accent.main : tokens.glassBorder,
-                          },
-                        ]}
-                      >
-                        <Text style={[styles.reactionText, { color: tokens.textPrimary }]}>
-                          {r.emoji} {r.count}
-                        </Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                )}
-              </View>
-            );
-          }}
-        />
+          {toastMsg && (
+            <View style={styles.toastPill}>
+              <Text style={styles.toastText}>{toastMsg}</Text>
+            </View>
+          )}
 
+          {showScrollDown && !searchOpen && (
+            <Pressable
+              onPress={() => {
+                setNewWhileAway(0);
+                listRef.current?.scrollToEnd({ animated: true });
+              }}
+              style={[
+                styles.scrollFab,
+                { backgroundColor: tokens.glassStrong, borderColor: tokens.glassBorder },
+              ]}
+              hitSlop={8}
+            >
+              {newWhileAway > 0 && (
+                <View style={[styles.scrollBadge, { backgroundColor: tokens.accent.main }]}>
+                  <Text style={styles.scrollBadgeText}>
+                    {newWhileAway > 99 ? "99+" : newWhileAway}
+                  </Text>
+                </View>
+              )}
+              <ChevronDown size={18} color={tokens.textPrimary} />
+            </Pressable>
+          )}
+        </View>
+
+        {/* Quick Emoji Tray */}
+        {emojiOpen && (
+          <View
+            style={[
+              styles.emojiTray,
+              { backgroundColor: tokens.glassStrong, borderTopColor: tokens.glassBorder },
+            ]}
+          >
+            {QUICK_EMOJIS.map((em) => (
+              <Pressable
+                key={em}
+                onPress={() => handleChangeText(`${text}${em}`)}
+                style={styles.emojiCell}
+              >
+                <Text style={{ fontSize: 22 }}>{em}</Text>
+              </Pressable>
+            ))}
+          </View>
+        )}
+
+        {/* Reply / Edit Preview Bar */}
         {(replyTo || editingMsg) && (
           <View
             style={[
@@ -599,12 +1002,21 @@ export default function ChatDetailScreen() {
           </View>
         )}
 
+        {/* Composer */}
         <View
           style={[
             styles.composer,
             { borderTopColor: tokens.glassBorder, backgroundColor: tokens.glassStrong },
           ]}
         >
+          <Pressable
+            onPress={() => setEmojiOpen((v) => !v)}
+            style={styles.composerIconBtn}
+            hitSlop={6}
+            accessibilityLabel="Toggle emoji tray"
+          >
+            <Smile size={20} color={emojiOpen ? tokens.accent.main : tokens.textSecondary} />
+          </Pressable>
           <TextInput
             placeholder="Message (works offline & nearby)..."
             placeholderTextColor={tokens.textMuted}
@@ -620,6 +1032,19 @@ export default function ChatDetailScreen() {
               },
             ]}
           />
+          <Pressable
+            onPress={() =>
+              Alert.alert(
+                "Attachments",
+                "File/media picker upload is scheduled in a later phase — text, emoji, replies, and offline queue are live."
+              )
+            }
+            style={styles.composerIconBtn}
+            hitSlop={6}
+            accessibilityLabel="Attachments"
+          >
+            <Paperclip size={19} color={tokens.textSecondary} />
+          </Pressable>
           <Pressable
             onPress={() => void handleSend()}
             disabled={!text.trim() || sending}
@@ -681,6 +1106,35 @@ export default function ChatDetailScreen() {
               </Pressable>
             )}
 
+            {selectedMsg?.body && !selectedMsg.deletedForAllAt && (
+              <Pressable
+                style={styles.sheetRow}
+                onPress={() => {
+                  const body = selectedMsg.body ?? "";
+                  setSelectedMsg(null);
+                  void handleCopyText(body);
+                }}
+              >
+                <Copy size={18} color={tokens.textPrimary} />
+                <Text style={[styles.sheetText, { color: tokens.textPrimary }]}>Copy</Text>
+              </Pressable>
+            )}
+
+            {selectedMsg && !selectedMsg.deletedForAllAt && (
+              <Pressable
+                style={styles.sheetRow}
+                onPress={() => {
+                  const target = selectedMsg;
+                  setSelectedMsg(null);
+                  setForwardTargets([]);
+                  setForwardMsg(target);
+                }}
+              >
+                <Forward size={18} color={tokens.textPrimary} />
+                <Text style={[styles.sheetText, { color: tokens.textPrimary }]}>Forward</Text>
+              </Pressable>
+            )}
+
             {selectedMsg && selectedIsOwn && !selectedMsg.deletedForAllAt && selectedMsg.body && (
               <Pressable
                 style={styles.sheetRow}
@@ -702,7 +1156,9 @@ export default function ChatDetailScreen() {
                 onPress={() => {
                   const target = selectedMsg;
                   setSelectedMsg(null);
-                  void togglePinMessage(id, target.id, !target.isPinned).catch(() => {});
+                  void togglePinMessage(id, target.id, !target.isPinned)
+                    .then(() => showToast(target.isPinned ? "Message unpinned" : "Message pinned"))
+                    .catch(() => Alert.alert("Permission denied", "Could not change pin state."));
                 }}
               >
                 <Pin size={18} color={tokens.textPrimary} />
@@ -718,7 +1174,9 @@ export default function ChatDetailScreen() {
                 onPress={() => {
                   const target = selectedMsg;
                   setSelectedMsg(null);
-                  void toggleBookmarkMessage(id, target.id, !target.isBookmarked).catch(() => {});
+                  void toggleBookmarkMessage(id, target.id, !target.isBookmarked)
+                    .then(() => showToast(target.isBookmarked ? "Bookmark removed" : "Saved to bookmarks"))
+                    .catch(() => {});
                 }}
               >
                 <Bookmark size={18} color={tokens.textPrimary} />
@@ -728,16 +1186,31 @@ export default function ChatDetailScreen() {
               </Pressable>
             )}
 
-            {selectedMsg?.body && !selectedMsg.deletedForAllAt && (
+            {selectedMsg && (
               <Pressable
                 style={styles.sheetRow}
                 onPress={() => {
-                  void Share.share({ message: selectedMsg.body ?? "" });
+                  const target = selectedMsg;
                   setSelectedMsg(null);
+                  setSelectedIds(new Set([target.id]));
                 }}
               >
-                <Share2 size={18} color={tokens.textPrimary} />
-                <Text style={[styles.sheetText, { color: tokens.textPrimary }]}>Share / Copy</Text>
+                <CheckSquare size={18} color={tokens.textPrimary} />
+                <Text style={[styles.sheetText, { color: tokens.textPrimary }]}>Select</Text>
+              </Pressable>
+            )}
+
+            {selectedMsg && (
+              <Pressable
+                style={styles.sheetRow}
+                onPress={() => {
+                  const target = selectedMsg;
+                  setSelectedMsg(null);
+                  setInfoMsg(target);
+                }}
+              >
+                <Info size={18} color={tokens.textPrimary} />
+                <Text style={[styles.sheetText, { color: tokens.textPrimary }]}>Message info</Text>
               </Pressable>
             )}
 
@@ -753,11 +1226,11 @@ export default function ChatDetailScreen() {
                   }}
                 >
                   <RefreshCw size={18} color={tokens.accent.main} />
-                  <Text style={[styles.sheetText, { color: tokens.accent.main }]}>Retry Now</Text>
+                  <Text style={[styles.sheetText, { color: tokens.accent.main }]}>Retry sending</Text>
                 </Pressable>
               )}
 
-            {selectedMsg && (
+            {selectedMsg && id && (
               <Pressable
                 style={styles.sheetRow}
                 onPress={() => {
@@ -772,8 +1245,8 @@ export default function ChatDetailScreen() {
                         prev.filter((m) => m.clientMsgId !== target.clientMsgId)
                       )
                     );
-                  } else if (id) {
-                    void deleteRemoteMessage(id, target.id, "me");
+                  } else {
+                    handleConfirmDelete(target, "me");
                   }
                 }}
               >
@@ -788,12 +1261,132 @@ export default function ChatDetailScreen() {
                 onPress={() => {
                   const target = selectedMsg;
                   setSelectedMsg(null);
-                  void deleteRemoteMessage(id, target.id, "everyone");
+                  handleConfirmDelete(target, "everyone");
                 }}
               >
                 <Trash2 size={18} color={tokens.danger} />
                 <Text style={[styles.sheetText, { color: tokens.danger }]}>Delete for everyone</Text>
               </Pressable>
+            )}
+          </View>
+        </Pressable>
+      </Modal>
+
+      {/* Forward Message Modal */}
+      <Modal
+        visible={Boolean(forwardMsg)}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setForwardMsg(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View
+            style={[
+              styles.actionSheet,
+              {
+                backgroundColor: tokens.isDark ? "#0f172a" : "#ffffff",
+                borderColor: tokens.glassBorder,
+                maxHeight: "75%",
+              },
+            ]}
+          >
+            <View style={styles.modalHeaderRow}>
+              <Text style={[styles.sheetTitle, { color: tokens.textPrimary }]}>Forward to...</Text>
+              <Pressable onPress={() => setForwardMsg(null)}>
+                <X size={20} color={tokens.textMuted} />
+              </Pressable>
+            </View>
+            <FlatList
+              data={conversations.filter((c) => c.id !== id)}
+              keyExtractor={(c) => c.id}
+              renderItem={({ item }) => {
+                const picked = forwardTargets.includes(item.id);
+                return (
+                  <Pressable
+                    onPress={() =>
+                      setForwardTargets((prev) =>
+                        picked ? prev.filter((x) => x !== item.id) : [...prev, item.id]
+                      )
+                    }
+                    style={styles.sheetRow}
+                  >
+                    <View
+                      style={[
+                        styles.fwdCheck,
+                        {
+                          backgroundColor: picked ? tokens.accent.main : "transparent",
+                          borderColor: picked ? tokens.accent.main : tokens.textMuted,
+                        },
+                      ]}
+                    />
+                    <Text style={[styles.sheetText, { color: tokens.textPrimary, flex: 1 }]} numberOfLines={1}>
+                      {item.peer?.displayName ?? item.title ?? "Conversation"}
+                    </Text>
+                  </Pressable>
+                );
+              }}
+            />
+            <Pressable
+              disabled={forwardTargets.length === 0}
+              onPress={() => {
+                if (!forwardMsg) return;
+                const msgId = forwardMsg.id;
+                const targets = [...forwardTargets];
+                setForwardMsg(null);
+                setForwardTargets([]);
+                void forwardMessage(msgId, targets)
+                  .then(() => showToast(`Forwarded to ${targets.length} chat(s)`))
+                  .catch(() => Alert.alert("Forward failed", "Connect to internet to forward messages."));
+              }}
+              style={[
+                styles.fwdBtn,
+                { backgroundColor: tokens.accent.main, opacity: forwardTargets.length ? 1 : 0.45 },
+              ]}
+            >
+              <Text style={styles.fwdBtnText}>Forward ({forwardTargets.length})</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Message Info Modal */}
+      <Modal
+        visible={Boolean(infoMsg)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setInfoMsg(null)}
+      >
+        <Pressable style={styles.modalBackdrop} onPress={() => setInfoMsg(null)}>
+          <View
+            style={[
+              styles.actionSheet,
+              {
+                backgroundColor: tokens.isDark ? "#0f172a" : "#ffffff",
+                borderColor: tokens.glassBorder,
+              },
+            ]}
+          >
+            <Text style={[styles.sheetTitle, { color: tokens.textPrimary }]}>Message Info</Text>
+            {infoMsg && (
+              <View style={{ gap: 6, paddingHorizontal: 8 }}>
+                <Text style={[styles.infoLine, { color: tokens.textSecondary }]}>
+                  Status: {infoMsg.deliveryStatus}
+                </Text>
+                <Text style={[styles.infoLine, { color: tokens.textSecondary }]}>
+                  Transport: {infoMsg.originTransport}
+                </Text>
+                <Text style={[styles.infoLine, { color: tokens.textSecondary }]}>
+                  Sent: {new Date(infoMsg.clientCreatedAt).toLocaleString()}
+                </Text>
+                {infoMsg.editedAt && (
+                  <Text style={[styles.infoLine, { color: tokens.textSecondary }]}>
+                    Edited: {new Date(infoMsg.editedAt).toLocaleString()}
+                  </Text>
+                )}
+                <Text style={[styles.infoMono, { color: tokens.textMuted }]}>
+                  ID: {infoMsg.id}
+                </Text>
+              </View>
             )}
           </View>
         </Pressable>
@@ -901,12 +1494,24 @@ const styles = StyleSheet.create({
   searchBar: {
     flexDirection: "row",
     alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+  },
+  searchInput: { flex: 1, fontSize: 14, paddingVertical: 4 },
+  matchCount: { fontSize: 11, fontWeight: "700" },
+  serverSearchBtn: { fontSize: 12, fontWeight: "700", paddingHorizontal: 4 },
+  pinnedBanner: {
+    flexDirection: "row",
+    alignItems: "center",
     gap: 8,
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderBottomWidth: 1,
   },
-  searchInput: { flex: 1, fontSize: 14 },
+  pinnedLabel: { fontSize: 11, fontWeight: "800" },
+  pinnedPreview: { fontSize: 12 },
   syncBanner: {
     flexDirection: "row",
     alignItems: "center",
@@ -917,41 +1522,70 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   syncBannerText: { color: "#fde68a", fontSize: 11, fontWeight: "600" },
-  list: { padding: 14, gap: 8 },
-  msgWrap: { gap: 3 },
-  bubble: {
-    maxWidth: "82%",
-    borderRadius: 18,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    gap: 4,
-  },
-  replyQuote: {
-    borderLeftWidth: 2.5,
-    borderRadius: 8,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    marginBottom: 2,
-  },
-  replyAuthor: { fontSize: 11, fontWeight: "700" },
-  replyText: { fontSize: 12 },
-  body: { fontSize: 15, lineHeight: 21 },
-  metaRow: {
+  list: { paddingVertical: 12, gap: 1 },
+  datePillWrap: { alignItems: "center", marginVertical: 10 },
+  datePill: { borderRadius: 999, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 4 },
+  datePillText: { fontSize: 11, fontWeight: "700" },
+  unreadDividerWrap: {
     flexDirection: "row",
-    justifyContent: "flex-end",
     alignItems: "center",
-    gap: 5,
+    gap: 8,
+    marginVertical: 10,
+    paddingHorizontal: 14,
   },
-  retryTag: { fontSize: 10, color: "#fecaca", fontWeight: "700" },
-  time: { fontSize: 10 },
-  reactionRow: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginTop: 1 },
-  reactionPill: {
-    borderWidth: 1,
+  unreadDividerLine: { flex: 1, height: StyleSheet.hairlineWidth, opacity: 0.6 },
+  unreadDividerText: { fontSize: 11, fontWeight: "800" },
+  loadOlderBtn: {
+    alignSelf: "center",
     borderRadius: 999,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    marginBottom: 8,
   },
-  reactionText: { fontSize: 11, fontWeight: "600" },
+  loadOlderText: { fontSize: 12, fontWeight: "700" },
+  toastPill: {
+    position: "absolute",
+    alignSelf: "center",
+    bottom: 16,
+    borderRadius: 999,
+    backgroundColor: "rgba(15,23,42,0.92)",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  toastText: { color: "#f8fafc", fontSize: 12, fontWeight: "700" },
+  scrollFab: {
+    position: "absolute",
+    right: 14,
+    bottom: 14,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  scrollBadge: {
+    position: "absolute",
+    top: -6,
+    right: -4,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 4,
+  },
+  scrollBadgeText: { color: "#fff", fontSize: 10, fontWeight: "800" },
+  emojiTray: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "space-between",
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+  },
+  emojiCell: { width: "12.5%", alignItems: "center", paddingVertical: 5 },
   replyBar: {
     flexDirection: "row",
     alignItems: "center",
@@ -961,26 +1595,30 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
   },
   replyBarAccent: { width: 3, height: 32, borderRadius: 2 },
+  replyAuthor: { fontSize: 11, fontWeight: "700" },
+  replyText: { fontSize: 12 },
   composer: {
     flexDirection: "row",
     alignItems: "flex-end",
-    gap: 8,
-    padding: 10,
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 8,
     borderTopWidth: 1,
   },
+  composerIconBtn: { width: 34, height: 40, alignItems: "center", justifyContent: "center" },
   input: {
     flex: 1,
-    maxHeight: 110,
-    borderRadius: 18,
+    maxHeight: 116,
+    borderRadius: 20,
     borderWidth: 1,
     paddingHorizontal: 14,
-    paddingVertical: 10,
+    paddingVertical: 9,
     fontSize: 15,
   },
   sendBtn: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -994,8 +1632,16 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     borderWidth: 1,
     padding: 14,
-    gap: 6,
+    gap: 4,
   },
+  modalHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 8,
+    paddingBottom: 6,
+  },
+  sheetTitle: { fontSize: 16, fontWeight: "800" },
   quickReactBar: {
     flexDirection: "row",
     justifyContent: "space-around",
@@ -1012,8 +1658,13 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    paddingVertical: 12,
+    paddingVertical: 11,
     paddingHorizontal: 8,
   },
   sheetText: { fontSize: 15, fontWeight: "600" },
+  fwdCheck: { width: 18, height: 18, borderRadius: 9, borderWidth: 2 },
+  fwdBtn: { borderRadius: 12, paddingVertical: 12, alignItems: "center", marginTop: 8 },
+  fwdBtnText: { color: "#fff", fontSize: 14, fontWeight: "700" },
+  infoLine: { fontSize: 13 },
+  infoMono: { fontSize: 11, fontFamily: "monospace", marginTop: 4 },
 });

@@ -16,6 +16,7 @@ import {
   invalidateConversationForUsers,
   RedisCache,
 } from "../../lib/cache.js";
+import type { PushNotifier } from "../../lib/push-notifications.js";
 import { sendSuccess } from "../../lib/http.js";
 import { createRateLimiter } from "../../middleware/rateLimit.js";
 import { validate } from "../../middleware/validate.js";
@@ -32,7 +33,8 @@ export function createConversationsRouter(
   redis: Redis | null,
   authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
   getRealtime: () => RealtimeHub | null,
-  cache: RedisCache = new RedisCache(redis)
+  cache: RedisCache = new RedisCache(redis),
+  pushNotifier?: PushNotifier
 ) {
   const router = Router();
   const sendLimit = createRateLimiter({
@@ -174,6 +176,10 @@ export function createConversationsRouter(
           [req.auth!.userId, ...result.notifyUserIds],
           { includeMessages: result.updatedMessageIds.length > 0 }
         );
+        // Always sync cleared unread state to reader's own devices even if read receipts are disabled
+        getRealtime()?.emitToUsers([req.auth!.userId], SOCKET_EVENTS.CONVERSATION_UPDATED, {
+          conversationId: String(req.params.id),
+        });
         if (!result.suppressedByPrivacy && result.updatedMessageIds.length > 0) {
           getRealtime()?.emitToUsers(result.notifyUserIds, SOCKET_EVENTS.RECEIPT_UPDATE, {
             conversationId: String(req.params.id),
@@ -316,6 +322,25 @@ export function createConversationsRouter(
             conversationId: String(req.params.id),
             lastMessage: result.message,
           });
+          const pushRecipients = result.memberUserIds.filter((uid) => uid !== req.auth!.userId);
+          if (pushNotifier && pushRecipients.length > 0) {
+            void pushNotifier.getSenderDisplayName(req.auth!.userId).then((senderName) =>
+              pushNotifier.notifyUsers(pushRecipients, {
+                title: senderName,
+                body: result.message.body?.trim() || "New message",
+                channelId: "nodus_messages",
+                tag: `msg:${result.message.id}`,
+                threadId: String(req.params.id),
+                data: {
+                  type: "message",
+                  messageId: result.message.id,
+                  clientMsgId: result.message.clientMsgId,
+                  conversationId: String(req.params.id),
+                  title: senderName,
+                },
+              })
+            );
+          }
         }
         sendSuccess(
           res,

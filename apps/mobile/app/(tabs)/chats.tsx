@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from "react";
-import { FlatList, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
+import { FlatList, Modal, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
-import { BellOff, Pin, RefreshCw, Search, WifiOff } from "lucide-react-native";
+import { Archive, Bell, BellOff, Pin, RefreshCw, Search, WifiOff } from "lucide-react-native";
+import type { ConversationSummary } from "@nodus/shared-types";
 import { DeliveryTicks } from "@/components/DeliveryTicks";
 import { GlassCard } from "@/components/GlassCard";
 import { GradientScreen } from "@/components/GradientScreen";
@@ -37,19 +38,28 @@ export default function ChatsTabScreen() {
     failedOutboxCount,
     refreshInbox,
     syncNow,
+    updateConversationPrefs,
   } = useChat();
   const { tokens } = useTheme();
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<"all" | "unread">("all");
+  const [filter, setFilter] = useState<"all" | "unread" | "archived">("all");
+  const [selectedConv, setSelectedConv] = useState<ConversationSummary | null>(null);
 
   const unreadThreadsCount = useMemo(
-    () => conversations.filter((c) => c.unreadCount > 0 || c.isMarkedUnread).length,
+    () => conversations.filter((c) => !c.isArchived && (c.unreadCount > 0 || c.isMarkedUnread)).length,
+    [conversations]
+  );
+
+  const archivedCount = useMemo(
+    () => conversations.filter((c) => c.isArchived).length,
     [conversations]
   );
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return conversations.filter((c) => {
+      if (filter === "archived" && !c.isArchived) return false;
+      if (filter !== "archived" && c.isArchived) return false;
       if (filter === "unread" && c.unreadCount <= 0 && !c.isMarkedUnread) return false;
       if (!q) return true;
       const name = c.peer?.displayName ?? c.title ?? "";
@@ -84,7 +94,7 @@ export default function ChatsTabScreen() {
             ]}
           >
             <Text style={[styles.chipText, { color: filter === "all" ? tokens.accent.main : tokens.textSecondary }]}>
-              All ({conversations.length})
+              All ({conversations.filter((c) => !c.isArchived).length})
             </Text>
           </Pressable>
           <Pressable
@@ -99,6 +109,20 @@ export default function ChatsTabScreen() {
           >
             <Text style={[styles.chipText, { color: filter === "unread" ? tokens.accent.main : tokens.textSecondary }]}>
               Unread ({unreadThreadsCount})
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => setFilter("archived")}
+            style={[
+              styles.chip,
+              {
+                backgroundColor: filter === "archived" ? tokens.accent.soft : tokens.inputBg,
+                borderColor: filter === "archived" ? tokens.accent.main : tokens.glassBorder,
+              },
+            ]}
+          >
+            <Text style={[styles.chipText, { color: filter === "archived" ? tokens.accent.main : tokens.textSecondary }]}>
+              Archived ({archivedCount})
             </Text>
           </Pressable>
         </View>
@@ -145,7 +169,9 @@ export default function ChatsTabScreen() {
               <Text style={[styles.empty, { color: tokens.textSecondary }]}>
                 {filter === "unread"
                   ? "All caught up — no unread conversations."
-                  : "No conversations yet. Find a contact to start chatting — online, offline, or nearby."}
+                  : filter === "archived"
+                    ? "No archived conversations. Long-press any chat to archive it."
+                    : "No conversations yet. Find a contact to start chatting — online, offline, or nearby."}
               </Text>
             </GlassCard>
           }
@@ -156,7 +182,10 @@ export default function ChatsTabScreen() {
             const isMuted = Boolean(item.mutedUntil && new Date(item.mutedUntil).getTime() > Date.now());
             const timeLabel = formatShortTimestamp(item.lastMessage?.createdAt ?? item.lastMessageAt);
             return (
-              <Pressable onPress={() => router.push({ pathname: "/chat/[id]", params: { id: item.id, title: name } })}>
+              <Pressable
+                onPress={() => router.push({ pathname: "/chat/[id]", params: { id: item.id, title: name } })}
+                onLongPress={() => setSelectedConv(item)}
+              >
                 <GlassCard padding={14}>
                   <View style={styles.row}>
                     <View style={[styles.avatar, { backgroundColor: tokens.accent.soft }]}>
@@ -227,6 +256,85 @@ export default function ChatsTabScreen() {
           }}
         />
       </View>
+
+      <Modal
+        visible={Boolean(selectedConv)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSelectedConv(null)}
+      >
+        <Pressable style={styles.sheetBackdrop} onPress={() => setSelectedConv(null)}>
+          <View
+            style={[
+              styles.sheetCard,
+              {
+                backgroundColor: tokens.isDark ? "#0f172a" : "#ffffff",
+                borderColor: tokens.glassBorder,
+              },
+            ]}
+          >
+            {selectedConv && (() => {
+              const isMuted = Boolean(
+                selectedConv.mutedUntil && new Date(selectedConv.mutedUntil).getTime() > Date.now()
+              );
+              const title = selectedConv.peer?.displayName ?? selectedConv.title ?? "Conversation";
+              return (
+                <>
+                  <Text style={[styles.sheetTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
+                    {title}
+                  </Text>
+                  <Pressable
+                    style={styles.sheetRow}
+                    onPress={() => {
+                      const target = selectedConv;
+                      setSelectedConv(null);
+                      void updateConversationPrefs(target.id, { isPinned: !target.isPinned });
+                    }}
+                  >
+                    <Pin size={18} color={tokens.accent.main} />
+                    <Text style={[styles.sheetText, { color: tokens.textPrimary }]}>
+                      {selectedConv.isPinned ? "Unpin conversation" : "Pin conversation"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.sheetRow}
+                    onPress={() => {
+                      const target = selectedConv;
+                      setSelectedConv(null);
+                      const nextMute = isMuted
+                        ? null
+                        : new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString();
+                      void updateConversationPrefs(target.id, { mutedUntil: nextMute });
+                    }}
+                  >
+                    {isMuted ? (
+                      <Bell size={18} color={tokens.success} />
+                    ) : (
+                      <BellOff size={18} color={tokens.warning} />
+                    )}
+                    <Text style={[styles.sheetText, { color: tokens.textPrimary }]}>
+                      {isMuted ? "Unmute notifications" : "Mute for 8 hours"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.sheetRow}
+                    onPress={() => {
+                      const target = selectedConv;
+                      setSelectedConv(null);
+                      void updateConversationPrefs(target.id, { isArchived: !target.isArchived });
+                    }}
+                  >
+                    <Archive size={18} color={tokens.textSecondary} />
+                    <Text style={[styles.sheetText, { color: tokens.textPrimary }]}>
+                      {selectedConv.isArchived ? "Unarchive chat" : "Archive chat"}
+                    </Text>
+                  </Pressable>
+                </>
+              );
+            })()}
+          </View>
+        </Pressable>
+      </Modal>
     </GradientScreen>
   );
 }
@@ -266,4 +374,9 @@ const styles = StyleSheet.create({
   badge: { minWidth: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", paddingHorizontal: 6 },
   badgeText: { color: "#fff", fontSize: 11, fontWeight: "700" },
   empty: { fontSize: 13, textAlign: "center", lineHeight: 20 },
+  sheetBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.55)", justifyContent: "flex-end", padding: 16 },
+  sheetCard: { borderRadius: 20, borderWidth: 1, padding: 16, gap: 4 },
+  sheetTitle: { fontSize: 16, fontWeight: "800", paddingHorizontal: 8, paddingBottom: 8 },
+  sheetRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 12, paddingHorizontal: 8 },
+  sheetText: { fontSize: 15, fontWeight: "600" },
 });

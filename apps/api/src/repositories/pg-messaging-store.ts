@@ -1441,12 +1441,18 @@ export class PostgresMessagingStore implements MessagingStore {
       if ((devCheck.rowCount ?? 0) > 0) validDeviceId = deviceId;
     }
 
-    await this.getPool().query(
+    const insertRes = await this.getPool().query(
       `INSERT INTO public.message_receipts (message_id, user_id, device_id, state, transport)
        VALUES ($1, $2, $3, 'delivered', $4)
-       ON CONFLICT (message_id, user_id, state) DO NOTHING`,
+       ON CONFLICT (message_id, user_id, state) DO NOTHING
+       RETURNING message_id`,
       [messageId, recipientUserId, validDeviceId, transport]
     );
+
+    // Strictly idempotent: skip redundant socket broadcasts & cache churn on duplicate ACKs
+    if ((insertRes.rowCount ?? 0) === 0) {
+      return null;
+    }
 
     const memberUserIds = await this.listConversationMemberIds(conversationId);
     return {

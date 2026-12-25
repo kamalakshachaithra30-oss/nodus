@@ -83,6 +83,7 @@ class NodusNearbyModule : Module() {
 
     OnDestroy {
       NodusNearbyForegroundService.onStopRequested = null
+      runCatching { NodusCallAudio.stopCallAudio(context) }
       runCatching {
         connectionsClient.stopAdvertising()
         connectionsClient.stopDiscovery()
@@ -301,6 +302,77 @@ class NodusNearbyModule : Module() {
 
     AsyncFunction("getConnectionStatus") { endpointId: String ->
       (peers[endpointId]?.get("connectionState") as? String) ?: "disconnected"
+    }
+
+    // Phase 2: Real Android hardware call audio routing, proximity lock & ringtones
+    AsyncFunction("callAudioStart") { preferSpeaker: Boolean ->
+      NodusCallAudio.startCallAudio(context, preferSpeaker)
+    }
+
+    AsyncFunction("callAudioSetRoute") { route: String ->
+      NodusCallAudio.setRoute(context, route)
+    }
+
+    AsyncFunction("callAudioGetStatus") {
+      NodusCallAudio.getStatus(context)
+    }
+
+    AsyncFunction("callAudioStartRingtone") {
+      NodusCallAudio.startIncomingRingtone(context)
+    }
+
+    AsyncFunction("callAudioStartRingback") {
+      NodusCallAudio.startOutgoingRingback()
+    }
+
+    AsyncFunction("callAudioStopRingtone") {
+      NodusCallAudio.stopRingtone()
+    }
+
+    AsyncFunction("callAudioStop") {
+      NodusCallAudio.stopCallAudio(context)
+    }
+
+    AsyncFunction("copyTextToClipboard") { text: String ->
+      val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+      cm.setPrimaryClip(android.content.ClipData.newPlainText("Nodus", text))
+      true
+    }
+
+    // Native Telecom ConnectionService, FCM background auth bridge & Android 14+ full-screen check
+    AsyncFunction("syncAuthSession") { apiUrl: String, accessToken: String, deviceId: String ->
+      NodusNativePrefs.saveAuthSession(context, apiUrl, accessToken, deviceId)
+      true
+    }
+
+    AsyncFunction("clearAuthSession") {
+      NodusNativePrefs.clearAuthSession(context)
+      true
+    }
+
+    AsyncFunction("registerCallAccount") {
+      NodusCallConnectionService.registerPhoneAccount(context)
+      true
+    }
+
+    AsyncFunction("canUseFullScreenIntent") {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        nm.canUseFullScreenIntent()
+      } else {
+        true
+      }
+    }
+
+    AsyncFunction("openFullScreenIntentSettings") {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+          data = Uri.parse("package:${context.packageName}")
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+      }
+      true
     }
 
     AsyncFunction("getOrCreateIdentityKey") {

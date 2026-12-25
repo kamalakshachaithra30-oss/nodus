@@ -240,6 +240,7 @@ describe("@nodus/api Phase 4 nearby pairing, TURN creds & signaling", () => {
   it("issues short-lived TURN credentials without exposing TURN_AUTH_SECRET", () => {
     const cfg = buildIceConfiguration(
       loadEnv({
+        STUN_URLS: "stun:stun.l.google.com:19302,stun1.l.google.com:19302",
         TURN_URLS: "turn:turn.example.com:3478",
         TURN_AUTH_SECRET: "top-secret-permanent-key",
         TURN_CREDENTIAL_TTL_SEC: "600",
@@ -247,8 +248,32 @@ describe("@nodus/api Phase 4 nearby pairing, TURN creds & signaling", () => {
       ALICE
     );
     expect(cfg.hasTurn).toBe(true);
+    expect(cfg.iceServers[0]?.urls).toEqual([
+      "stun:stun.l.google.com:19302",
+      "stun:stun1.l.google.com:19302",
+    ]);
     expect(JSON.stringify(cfg)).not.toContain("top-secret-permanent-key");
-    expect(cfg.iceServers[0]?.username).toMatch(/^\d+:/);
+    const turnEntry = cfg.iceServers.find((s) => s.username);
+    expect(turnEntry?.username).toMatch(/^\d+:/);
+
+    // Static TURN provider support (e.g., Metered.ca / ExpressTURN / Cloudflare static creds)
+    const staticCfg = buildIceConfiguration(
+      loadEnv({
+        STUN_URLS: "",
+        TURN_URLS: "turn:static.example.com:3478,turns:static.example.com:5349?transport=tcp",
+        TURN_USERNAME: "static-user",
+        TURN_CREDENTIAL: "static-pass",
+      }),
+      ALICE
+    );
+    expect(staticCfg.hasTurn).toBe(true);
+    expect(staticCfg.iceServers[0]?.urls).toEqual([
+      "stun:stun.l.google.com:19302",
+      "stun:stun1.l.google.com:19302",
+      "stun:stun2.l.google.com:19302",
+    ]);
+    const staticTurn = staticCfg.iceServers.find((s) => s.username === "static-user");
+    expect(staticTurn?.credential).toBe("static-pass");
   });
 
   it("enforces pairing approval, nonce replay rejection, authorized signaling, and revocation", async () => {

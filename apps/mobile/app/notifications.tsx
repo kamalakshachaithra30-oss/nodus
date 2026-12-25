@@ -8,22 +8,27 @@ import { useAuth } from "@/context/AuthContext";
 import { useTheme } from "@/context/ThemeContext";
 import { mobileApiRequest } from "@/lib/api-client";
 
-interface NotificationRow {
-  id: string;
-  title: string;
-  body: string;
-  isRead?: boolean;
-  createdAt: string;
-}
+import {
+  cacheNotifications,
+  loadCachedNotifications,
+  markAllNotificationsReadLocal,
+  markNotificationReadLocal,
+  type CachedNotificationRow,
+} from "@/lib/db/sqlite";
+
+type NotificationRow = CachedNotificationRow;
 
 export default function NotificationsScreen() {
   const router = useRouter();
-  const { session, deviceId } = useAuth();
+  const { user, session, deviceId } = useAuth();
   const { tokens } = useTheme();
   const [items, setItems] = useState<NotificationRow[]>([]);
   const [loading, setLoading] = useState(false);
 
   const load = useCallback(async () => {
+    if (!user?.id) return;
+    const cached = await loadCachedNotifications(user.id).catch(() => []);
+    if (cached.length > 0) setItems(cached);
     if (!session) return;
     setLoading(true);
     try {
@@ -32,20 +37,23 @@ export default function NotificationsScreen() {
         deviceId,
       });
       setItems(d.notifications);
+      void cacheNotifications(user.id, d.notifications).catch(() => {});
     } catch {
-      // Offline
+      // Offline — cached SQLite notifications remain visible
     } finally {
       setLoading(false);
     }
-  }, [session, deviceId]);
+  }, [user?.id, session, deviceId]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   const markAllRead = async () => {
-    if (!session) return;
+    if (!user?.id) return;
     setItems((prev) => prev.map((i) => ({ ...i, isRead: true })));
+    void markAllNotificationsReadLocal(user.id).catch(() => {});
+    if (!session) return;
     await mobileApiRequest("/api/v1/notifications/read-all", {
       method: "POST",
       token: session.access_token,
@@ -54,8 +62,10 @@ export default function NotificationsScreen() {
   };
 
   const markOneRead = async (id: string) => {
-    if (!session) return;
+    if (!user?.id) return;
     setItems((prev) => prev.map((i) => (i.id === id ? { ...i, isRead: true } : i)));
+    void markNotificationReadLocal(user.id, id).catch(() => {});
+    if (!session) return;
     await mobileApiRequest(`/api/v1/notifications/${id}/read`, {
       method: "POST",
       token: session.access_token,

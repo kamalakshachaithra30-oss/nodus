@@ -5,11 +5,15 @@ import type {
 } from "@nodus/shared-types";
 import { mobileApiRequest, MobileApiError } from "./api-client";
 import {
+  enqueuePendingDeliveryAck,
   getDueOutboxItems,
+  getDuePendingDeliveryAcks,
   getSyncCheckpoint,
   markOutboxRetry,
+  markPendingDeliveryAckRetry,
   pruneDisposableCache,
   removeOutboxItem,
+  removePendingDeliveryAcks,
   setLastSyncedAt,
   setSyncCheckpoint,
   updateMessageStatus,
@@ -184,6 +188,46 @@ export async function flushMobileOutbox(
   }
 }
 
+export async function flushPendingDeliveryAcks(
+  ownerUserId: string,
+  accessToken: string,
+  deviceId: string
+): Promise<number> {
+  const due = await getDuePendingDeliveryAcks(ownerUserId);
+  if (due.length === 0) return 0;
+
+  const byTransport = new Map<string, string[]>();
+  for (const row of due) {
+    const list = byTransport.get(row.transport) ?? [];
+    list.push(row.messageId);
+    byTransport.set(row.transport, list);
+  }
+
+  let acked = 0;
+  for (const [transport, messageIds] of byTransport.entries()) {
+    try {
+      await mobileApiRequest("/api/v1/messages/delivered", {
+        method: "POST",
+        token: accessToken,
+        deviceId,
+        timeoutMs: 15_000,
+        body: { messageIds, transport },
+      });
+      await removePendingDeliveryAcks(ownerUserId, messageIds);
+      acked += messageIds.length;
+    } catch (err) {
+      const status = err instanceof MobileApiError ? err.status : 0;
+      if (status >= 400 && status < 500 && status !== 429 && status !== 408) {
+        // Permanent client error (e.g. deleted message / not a member) — drop from retry queue
+        await removePendingDeliveryAcks(ownerUserId, messageIds);
+      } else {
+        await markPendingDeliveryAckRetry(ownerUserId, messageIds, Date.now() + 15_000);
+      }
+    }
+  }
+  return acked;
+}
+
 export async function pullDeltaMessages(
   ownerUserId: string,
   accessToken: string,
@@ -191,6 +235,7 @@ export async function pullDeltaMessages(
 ): Promise<MessageRecord[]> {
   let sinceSeq = await getSyncCheckpoint(ownerUserId, "last_server_seq");
   const merged: MessageRecord[] = [];
+  const toAckDelivered: string[] = [];
   let hasMore = true;
   let pages = 0;
 
@@ -211,6 +256,14 @@ export async function pullDeltaMessages(
     for (const msg of resp.messages) {
       await upsertMessage(ownerUserId, msg);
       merged.push(msg);
+      // Confirm delivery ONLY for recipient messages after durable SQLite commit!
+      if (
+        msg.senderId !== ownerUserId &&
+        msg.deliveryStatus !== "delivered" &&
+        msg.deliveryStatus !== "read"
+      ) {
+        toAckDelivered.push(msg.id);
+      }
     }
 
     const nextSeq = typeof resp.nextSeq === "number" ? resp.nextSeq : sinceSeq;
@@ -223,6 +276,11 @@ export async function pullDeltaMessages(
     }
     hasMore = Boolean(resp.hasMore) && resp.messages.length > 0;
   }
+
+  if (toAckDelivered.length > 0) {
+    await enqueuePendingDeliveryAck(ownerUserId, toAckDelivered, "cloud");
+  }
+  await flushPendingDeliveryAcks(ownerUserId, accessToken, deviceId).catch(() => 0);
 
   await pruneDisposableCache(ownerUserId).catch(() => {});
   return merged;

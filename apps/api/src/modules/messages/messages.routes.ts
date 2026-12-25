@@ -24,6 +24,10 @@ import type { MessagingStore } from "../../repositories/messaging-store.js";
 import type { RealtimeHub } from "../../realtime/socket-server.js";
 
 const IdParams = z.object({ id: z.string().uuid() });
+const BatchDeliveredSchema = z.object({
+  messageIds: z.array(z.string().uuid()).min(1).max(200),
+  transport: z.enum(["cloud", "webrtc_p2p", "nearby_native", "mesh_relay"]).default("cloud"),
+});
 
 export function createMessagesRouter(
   messagingStore: MessagingStore,
@@ -68,6 +72,59 @@ export function createMessagesRouter(
     }
   });
 
+  // Phase 1: Idempotent batch delivery acknowledgement endpoint for offline reconnect,
+  // background sync, and push-received device confirmations.
+  router.post(
+    "/delivered",
+    authenticate,
+    validate({ body: BatchDeliveredSchema }),
+    async (req, res, next) => {
+      try {
+        const hub = getRealtime();
+        const uniqueIds = [...new Set<string>(req.body.messageIds)];
+        const transport = req.body.transport as "cloud" | "webrtc_p2p" | "nearby_native" | "mesh_relay";
+        const recordedIds: string[] = [];
+        const byConversation = new Map<string, { messageIds: string[]; notifyUserIds: Set<string> }>();
+
+        for (const msgId of uniqueIds) {
+          const receipt = await messagingStore.recordDelivered(
+            msgId,
+            req.auth!.userId,
+            req.auth!.deviceId ?? null,
+            transport
+          );
+          if (!receipt) continue;
+          recordedIds.push(receipt.messageId);
+          let entry = byConversation.get(receipt.conversationId);
+          if (!entry) {
+            entry = { messageIds: [], notifyUserIds: new Set() };
+            byConversation.set(receipt.conversationId, entry);
+          }
+          entry.messageIds.push(receipt.messageId);
+          for (const uid of receipt.notifyUserIds) entry.notifyUserIds.add(uid);
+        }
+
+        for (const [conversationId, entry] of byConversation.entries()) {
+          const notifyUserIds = [...entry.notifyUserIds];
+          await invalidateConversationForUsers(cache, conversationId, notifyUserIds, {
+            includeMessages: true,
+          });
+          hub?.emitToUsers(notifyUserIds, SOCKET_EVENTS.RECEIPT_UPDATE, {
+            conversationId,
+            messageIds: entry.messageIds,
+            userId: req.auth!.userId,
+            state: "delivered",
+            transport,
+          });
+        }
+
+        sendSuccess(res, { acknowledgedIds: recordedIds, count: recordedIds.length });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
   // Phase 3: Offline outbox batch upload (idempotent per clientMsgId)
   router.post(
     "/sync",
@@ -108,8 +165,12 @@ export function createMessagesRouter(
                 title: senderName,
                 body: item.message.body?.trim() || "New message",
                 channelId: "nodus_messages",
+                tag: `msg:${item.message.id}`,
+                threadId: item.message.conversationId,
                 data: {
                   type: "message",
+                  messageId: item.message.id,
+                  clientMsgId: item.message.clientMsgId,
                   conversationId: item.message.conversationId,
                   title: senderName,
                 },

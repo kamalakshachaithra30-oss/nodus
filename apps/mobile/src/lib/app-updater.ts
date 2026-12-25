@@ -8,14 +8,15 @@ import type {
   SignedReleaseDownloadResponse,
 } from "@nodus/shared-types";
 import { mobileApiRequest } from "./api-client";
+import { MOBILE_CONFIG } from "./config";
 import { computeFileSha256Hex } from "./sha256-stream";
 
 export function getInstalledAndroidVersion(): {
   versionName: string;
   versionCode: number;
 } {
-  const versionName = Constants.expoConfig?.version ?? "0.5.0";
-  const versionCode = Number(Constants.expoConfig?.android?.versionCode ?? 5);
+  const versionName = Constants.expoConfig?.version ?? MOBILE_CONFIG.appVersion;
+  const versionCode = Number(Constants.expoConfig?.android?.versionCode ?? 12);
   return { versionName, versionCode };
 }
 

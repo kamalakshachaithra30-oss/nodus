@@ -5,6 +5,7 @@ import type { MessageRecord, PairedDeviceRecord } from "@nodus/shared-types";
 import { mobileApiRequest } from "@/lib/api-client";
 import { savePairedDevices, updateMessageStatus, upsertMessage } from "@/lib/db/sqlite";
 import { getOrRotateAnonymousTag } from "@/lib/device";
+import { emitNearbyBusEvent } from "@/lib/local-bus";
 import { createMobileNearbyAdapter } from "@/lib/nearby-bridge";
 import { useAuth } from "./AuthContext";
 
@@ -39,6 +40,10 @@ const NearbyContext = createContext<NearbyContextValue | null>(null);
 export function NearbyProvider({ children }: { children: React.ReactNode }) {
   const { user, session, deviceId } = useAuth();
   const adapterRef = useRef<NativeNearbyTransportAdapter | null>(null);
+  const userIdRef = useRef<string | null>(user?.id ?? null);
+  userIdRef.current = user?.id ?? null;
+  const deviceIdRef = useRef<string | null>(deviceId);
+  deviceIdRef.current = deviceId;
 
   const [radioStatus, setRadioStatus] = useState<NearbyRadioStatus | null>(null);
   const [advertising, setAdvertising] = useState(false);
@@ -52,7 +57,9 @@ export function NearbyProvider({ children }: { children: React.ReactNode }) {
 
   const handleIncomingFrame = useCallback(
     async (endpointId: string, frame: NearbyWireFrame) => {
-      if (!user) return;
+      const activeUserId = userIdRef.current;
+      const activeDeviceId = deviceIdRef.current;
+      if (!activeUserId) return;
       if (frame.type === "message") {
         // Verify integrity hash before persisting or acknowledging
         const digest = await sha256Hex(frame.envelope.body ?? "");
@@ -64,7 +71,7 @@ export function NearbyProvider({ children }: { children: React.ReactNode }) {
             clientMsgId: frame.envelope.clientMsgId,
             conversationId: frame.envelope.conversationId,
             status: "rejected",
-            recipientDeviceId: deviceId ?? "unknown",
+            recipientDeviceId: activeDeviceId ?? "unknown",
             persistedAt: new Date().toISOString(),
             reason: "INTEGRITY_MISMATCH",
           });
@@ -93,7 +100,9 @@ export function NearbyProvider({ children }: { children: React.ReactNode }) {
           reactions: [],
           deliveryStatus: "delivered",
         };
-        const { duplicate } = await upsertMessage(user.id, localMsg);
+        const { duplicate } = await upsertMessage(activeUserId, localMsg);
+        // Push live into open ChatContext timelines without waiting for cloud sync
+        emitNearbyBusEvent({ type: "message_upsert", message: localMsg });
 
         // Emit ACK ONLY after SQLite transaction commits durably
         await adapterRef.current?.sendFrame(endpointId, {
@@ -103,16 +112,28 @@ export function NearbyProvider({ children }: { children: React.ReactNode }) {
           clientMsgId: frame.envelope.clientMsgId,
           conversationId: frame.envelope.conversationId,
           status: duplicate ? "duplicate" : "persisted",
-          recipientDeviceId: deviceId ?? "unknown",
+          recipientDeviceId: activeDeviceId ?? "unknown",
           persistedAt: new Date().toISOString(),
         });
       } else if (frame.type === "message_ack" && frame.status !== "rejected") {
         // Recipient confirmed durable local persist — update ONLY delivery status
         // without overwriting the sender's message body!
-        await updateMessageStatus(user.id, frame.clientMsgId, "accepted_nearby", null);
+        const updated = await updateMessageStatus(
+          activeUserId,
+          frame.clientMsgId,
+          "accepted_nearby",
+          null
+        );
+        if (updated) {
+          emitNearbyBusEvent({
+            type: "status_update",
+            conversationId: updated.conversationId,
+            message: updated,
+          });
+        }
       }
     },
-    [user, deviceId]
+    []
   );
 
   useEffect(() => {

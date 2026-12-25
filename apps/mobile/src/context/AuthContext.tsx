@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import type { Session, User } from "@supabase/supabase-js";
 import type { DeviceRecord, Profile, UserSettings } from "@nodus/shared-types";
 import { mobileApiRequest } from "@/lib/api-client";
+import { clearNativeAuthSession, syncNativeAuthSession } from "@/lib/call-audio";
 import { MOBILE_CONFIG, isSupabaseMobileConfigured } from "@/lib/config";
 import { clearUserScope } from "@/lib/db/sqlite";
 import {
@@ -79,6 +80,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setAccentColor(data.settings.accentColor);
         await saveMobileDeviceId(data.device.id);
         setDeviceId(data.device.id);
+        void syncNativeAuthSession(MOBILE_CONFIG.apiUrl, activeSession.access_token, data.device.id);
         void registerForPushNotificationsAsync(activeSession.access_token, data.device.id);
       } catch (err) {
         setApiError(err instanceof Error ? err.message : "Could not reach Nodus API.");
@@ -126,6 +128,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signOut = useCallback(
     async (wipeLocal = false) => {
       const supabase = getSupabaseMobileClient();
+      void clearNativeAuthSession();
       if (session && deviceId) {
         await unregisterPushTokenAsync(session.access_token, deviceId);
       }

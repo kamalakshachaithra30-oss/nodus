@@ -11,6 +11,10 @@ const mockGetCheckpoint = vi.fn();
 const mockSetCheckpoint = vi.fn();
 const mockSetLastSynced = vi.fn();
 const mockPrune = vi.fn();
+const mockEnqueueAck = vi.fn();
+const mockGetDueAcks = vi.fn();
+const mockRemoveAcks = vi.fn();
+const mockRetryAcks = vi.fn();
 
 vi.mock("./api-client", () => ({
   mobileApiRequest: (...args: unknown[]) => mockApi(...args),
@@ -35,6 +39,10 @@ vi.mock("./db/sqlite", () => ({
   setSyncCheckpoint: (...args: unknown[]) => mockSetCheckpoint(...args),
   setLastSyncedAt: (...args: unknown[]) => mockSetLastSynced(...args),
   pruneDisposableCache: (...args: unknown[]) => mockPrune(...args),
+  enqueuePendingDeliveryAck: (...args: unknown[]) => mockEnqueueAck(...args),
+  getDuePendingDeliveryAcks: (...args: unknown[]) => mockGetDueAcks(...args),
+  removePendingDeliveryAcks: (...args: unknown[]) => mockRemoveAcks(...args),
+  markPendingDeliveryAckRetry: (...args: unknown[]) => mockRetryAcks(...args),
 }));
 
 import { flushMobileOutbox, pullDeltaMessages } from "./sync-engine";
@@ -69,6 +77,10 @@ describe("mobile sync-engine backend contract", () => {
     vi.clearAllMocks();
     mockUpdateStatus.mockResolvedValue(null);
     mockPrune.mockResolvedValue(undefined);
+    mockEnqueueAck.mockResolvedValue(undefined);
+    mockGetDueAcks.mockResolvedValue([]);
+    mockRemoveAcks.mockResolvedValue(undefined);
+    mockRetryAcks.mockResolvedValue(undefined);
   });
 
   it("handles status: stored, duplicate, and rejected accurately", async () => {
@@ -166,5 +178,34 @@ describe("mobile sync-engine backend contract", () => {
     expect(mockSetCheckpoint).toHaveBeenNthCalledWith(1, "user-1", "last_server_seq", 6);
     expect(mockSetCheckpoint).toHaveBeenNthCalledWith(2, "user-1", "last_server_seq", 7);
     expect(mockPrune).toHaveBeenCalledWith("user-1");
+    // Own outgoing messages must NEVER generate recipient delivery ACKs
+    expect(mockEnqueueAck).not.toHaveBeenCalled();
+  });
+
+  it("enqueues and flushes delivery ACKs only for incoming messages after delta sync", async () => {
+    const incoming: MessageRecord = { ...sampleMsg("s8", "c8", "from bob"), senderId: "user-2" };
+    mockGetCheckpoint.mockResolvedValue(7);
+    mockApi
+      .mockResolvedValueOnce({
+        messages: [incoming, sampleMsg("s9", "c9", "own msg")],
+        serverTime: "2026-12-25T10:03:00.000Z",
+        nextSeq: 9,
+        hasMore: false,
+      })
+      .mockResolvedValueOnce({ acknowledgedIds: ["s8"], count: 1 });
+    mockGetDueAcks.mockResolvedValueOnce([
+      { messageId: "s8", transport: "cloud", attemptCount: 0 },
+    ]);
+
+    await pullDeltaMessages("user-1", "tok", "dev-1");
+    expect(mockEnqueueAck).toHaveBeenCalledWith("user-1", ["s8"], "cloud");
+    expect(mockApi).toHaveBeenCalledWith(
+      "/api/v1/messages/delivered",
+      expect.objectContaining({
+        method: "POST",
+        body: { messageIds: ["s8"], transport: "cloud" },
+      })
+    );
+    expect(mockRemoveAcks).toHaveBeenCalledWith("user-1", ["s8"]);
   });
 });

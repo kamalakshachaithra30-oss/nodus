@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from "react";
-import { Alert, FlatList, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import React, { useCallback, useEffect, useState } from "react";
+import { Alert, FlatList, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
-import { MessageSquarePlus, Search } from "lucide-react-native";
+import { Check, MessageSquarePlus, Search, UserPlus, X } from "lucide-react-native";
 import type { ContactRecord, PublicProfile } from "@nodus/shared-types";
 import { GlassCard } from "@/components/GlassCard";
 import { GradientScreen } from "@/components/GradientScreen";
@@ -17,25 +17,31 @@ export default function ContactsTabScreen() {
   const [contacts, setContacts] = useState<ContactRecord[]>([]);
   const [search, setSearch] = useState("");
   const [results, setResults] = useState<PublicProfile[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const loadContacts = useCallback(async () => {
+    if (!user?.id) return;
+    const cached = await loadCachedContacts(user.id).catch(() => []);
+    if (cached.length > 0) setContacts(cached);
+    if (!session) return;
+    setRefreshing(true);
+    try {
+      const d = await mobileApiRequest<{ contacts: ContactRecord[] }>("/api/v1/contacts", {
+        token: session.access_token,
+        deviceId,
+      });
+      setContacts(d.contacts);
+      void cacheContacts(user.id, d.contacts).catch(() => {});
+    } catch {
+      // Offline — cached SQLite contacts remain visible
+    } finally {
+      setRefreshing(false);
+    }
+  }, [user?.id, session, deviceId]);
 
   useEffect(() => {
-    if (!user?.id) return;
-    void loadCachedContacts(user.id)
-      .then((cached) => {
-        if (cached.length > 0) setContacts(cached);
-      })
-      .catch(() => {});
-    if (!session) return;
-    void mobileApiRequest<{ contacts: ContactRecord[] }>("/api/v1/contacts", {
-      token: session.access_token,
-      deviceId,
-    })
-      .then((d) => {
-        setContacts(d.contacts);
-        void cacheContacts(user.id, d.contacts).catch(() => {});
-      })
-      .catch(() => {});
-  }, [user?.id, session, deviceId]);
+    void loadContacts();
+  }, [loadContacts]);
 
   useEffect(() => {
     if (!session || search.trim().length < 2) {
@@ -68,9 +74,66 @@ export default function ContactsTabScreen() {
     }
   };
 
-  const rows = search.trim().length >= 2
-    ? results.map((u) => ({ id: u.id, name: u.displayName, subtitle: `@${u.username}` }))
-    : contacts.map((c) => ({ id: c.peer.id, name: c.peer.displayName, subtitle: `@${c.peer.username} · ${c.status}` }));
+  const sendRequest = async (targetUserId: string, name: string) => {
+    if (!session) return;
+    try {
+      await mobileApiRequest("/api/v1/contacts/requests", {
+        method: "POST",
+        token: session.access_token,
+        deviceId,
+        body: { targetUserId },
+      });
+      Alert.alert("Request sent", `Contact request sent to ${name}.`);
+      void loadContacts();
+    } catch (err) {
+      Alert.alert("Could not send request", err instanceof Error ? err.message : "Error");
+    }
+  };
+
+  const respondRequest = async (contactId: string, action: "accept" | "decline") => {
+    if (!session) return;
+    try {
+      await mobileApiRequest(`/api/v1/contacts/requests/${contactId}`, {
+        method: "PATCH",
+        token: session.access_token,
+        deviceId,
+        body: { action },
+      });
+      void loadContacts();
+    } catch (err) {
+      Alert.alert("Action failed", err instanceof Error ? err.message : "Error");
+    }
+  };
+
+  const isDiscovering = search.trim().length >= 2;
+  type ContactListItem = {
+    kind: "discover" | "contact";
+    key: string;
+    peerId: string;
+    contactId: string | null;
+    name: string;
+    subtitle: string;
+    isPendingIncoming: boolean;
+  };
+  const rows: ContactListItem[] = isDiscovering
+    ? results.map((u) => ({
+        kind: "discover",
+        key: u.id,
+        peerId: u.id,
+        contactId: null,
+        name: u.displayName,
+        subtitle: `@${u.username}`,
+        isPendingIncoming: false,
+      }))
+    : contacts.map((c) => ({
+        kind: "contact",
+        key: c.id,
+        peerId: c.peer.id,
+        contactId: c.id,
+        name: c.peer.displayName,
+        subtitle: `@${c.peer.username} · ${c.status}`,
+        isPendingIncoming: c.status === "pending" && !c.isOutgoing,
+      }));
 
   return (
     <GradientScreen>
@@ -90,7 +153,14 @@ export default function ContactsTabScreen() {
 
         <FlatList
           data={rows}
-          keyExtractor={(i) => i.id}
+          keyExtractor={(i) => i.key}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => void loadContacts()}
+              tintColor={tokens.accent.main}
+            />
+          }
           contentContainerStyle={styles.list}
           ListEmptyComponent={
             <GlassCard>
@@ -106,9 +176,38 @@ export default function ContactsTabScreen() {
                   <Text style={[styles.name, { color: tokens.textPrimary }]}>{item.name}</Text>
                   <Text style={[styles.sub, { color: tokens.textMuted }]}>{item.subtitle}</Text>
                 </View>
-                <Pressable onPress={() => void startDirectChat(item.id, item.name)} style={[styles.msgBtn, { backgroundColor: tokens.accent.soft }]}>
-                  <MessageSquarePlus size={18} color={tokens.accent.main} />
-                </Pressable>
+                <View style={styles.actions}>
+                  {item.isPendingIncoming && item.contactId && (
+                    <>
+                      <Pressable
+                        onPress={() => void respondRequest(item.contactId!, "accept")}
+                        style={[styles.msgBtn, { backgroundColor: "rgba(34,197,94,0.2)" }]}
+                      >
+                        <Check size={17} color="#22c55e" />
+                      </Pressable>
+                      <Pressable
+                        onPress={() => void respondRequest(item.contactId!, "decline")}
+                        style={[styles.msgBtn, { backgroundColor: "rgba(239,68,68,0.2)" }]}
+                      >
+                        <X size={17} color={tokens.danger} />
+                      </Pressable>
+                    </>
+                  )}
+                  {item.kind === "discover" && (
+                    <Pressable
+                      onPress={() => void sendRequest(item.peerId, item.name)}
+                      style={[styles.msgBtn, { backgroundColor: tokens.inputBg }]}
+                    >
+                      <UserPlus size={17} color={tokens.textPrimary} />
+                    </Pressable>
+                  )}
+                  <Pressable
+                    onPress={() => void startDirectChat(item.peerId, item.name)}
+                    style={[styles.msgBtn, { backgroundColor: tokens.accent.soft }]}
+                  >
+                    <MessageSquarePlus size={18} color={tokens.accent.main} />
+                  </Pressable>
+                </View>
               </View>
             </GlassCard>
           )}
@@ -125,9 +224,10 @@ const styles = StyleSheet.create({
   searchInput: { flex: 1, fontSize: 14 },
   list: { gap: 10, paddingBottom: 24 },
   row: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 },
+  actions: { flexDirection: "row", alignItems: "center", gap: 6 },
   meta: { flex: 1 },
   name: { fontSize: 15, fontWeight: "700" },
   sub: { fontSize: 12 },
-  msgBtn: { width: 40, height: 40, borderRadius: 12, alignItems: "center", justifyContent: "center" },
+  msgBtn: { width: 38, height: 38, borderRadius: 12, alignItems: "center", justifyContent: "center" },
   empty: { fontSize: 13, textAlign: "center" },
 });

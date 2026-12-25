@@ -3,9 +3,17 @@ import { StyleSheet, Text, View } from "react-native";
 import { AlertCircle, Check, CheckCheck, Clock, RefreshCw } from "lucide-react-native";
 import type { MessageRecord } from "@nodus/shared-types";
 
+/**
+ * WhatsApp-style three-state message indicators:
+ *   - Queued / sending      -> clock / spinner
+ *   - Sent (server stored)  -> single grey tick
+ *   - Delivered             -> double grey ticks
+ *   - Read                  -> double blue ticks
+ *   - Failed                -> red alert icon (tap to retry)
+ */
 export function DeliveryTicks({
   status,
-  color = "rgba(255,255,255,0.85)",
+  color = "#94a3b8",
   readColor = "#38bdf8",
 }: {
   status: MessageRecord["deliveryStatus"];
@@ -28,8 +36,8 @@ export function DeliveryTicks({
     case "waiting_server_sync":
       return (
         <View style={styles.row}>
-          <Check size={13} color={readColor} />
-          <Text style={[styles.micro, { color: readColor }]}>Nearby</Text>
+          <CheckCheck size={13} color={color} />
+          <Text style={[styles.micro, { color }]}>Nearby</Text>
         </View>
       );
     case "server_stored":

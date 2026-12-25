@@ -328,8 +328,12 @@ export function attachSocketServer(deps: {
                   title: senderName,
                   body: result.message.body?.trim() || "New message",
                   channelId: "nodus_messages",
+                  tag: `msg:${result.message.id}`,
+                  threadId: conversationId,
                   data: {
                     type: "message",
+                    messageId: result.message.id,
+                    clientMsgId: result.message.clientMsgId,
                     conversationId,
                     title: senderName,
                   },
@@ -416,6 +420,12 @@ export function attachSocketServer(deps: {
           parsed.data.transport
         );
         if (receipt) {
+          await invalidateConversationForUsers(
+            cache,
+            receipt.conversationId,
+            receipt.notifyUserIds,
+            { includeMessages: true }
+          );
           emitToUsers(receipt.notifyUserIds, SOCKET_EVENTS.RECEIPT_UPDATE, {
             conversationId: receipt.conversationId,
             messageIds: [receipt.messageId],
@@ -445,6 +455,11 @@ export function attachSocketServer(deps: {
           [userId, ...res.notifyUserIds],
           { includeMessages: res.updatedMessageIds.length > 0 }
         );
+        // Always sync cleared unread count across the reader's own devices even when
+        // read receipts are disabled by privacy settings (never sends blue ticks to sender!).
+        emitToUsers([userId], SOCKET_EVENTS.CONVERSATION_UPDATED, {
+          conversationId: parsed.data.conversationId,
+        });
         if (!res.suppressedByPrivacy && res.updatedMessageIds.length > 0) {
           emitToUsers(res.notifyUserIds, SOCKET_EVENTS.RECEIPT_UPDATE, {
             conversationId: parsed.data.conversationId,

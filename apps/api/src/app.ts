@@ -132,7 +132,7 @@ export function createApp(deps: AppDependencies) {
     app.use("/api/v1/reports", createReportsRouter(messagingStore, redis, authenticate));
     app.use(
       "/api/v1/conversations",
-      createConversationsRouter(messagingStore, redis, authenticate, getRealtime, cache)
+      createConversationsRouter(messagingStore, redis, authenticate, getRealtime, cache, pushNotifier)
     );
     app.use(
       "/api/v1/messages",
@@ -155,7 +155,7 @@ export function createApp(deps: AppDependencies) {
   }
 
   if (callsStore) {
-    app.use("/api/v1/calls", createCallsRouter(callsStore, authenticate, getRealtime, pushNotifier));
+    app.use("/api/v1/calls", createCallsRouter(callsStore, authenticate, getRealtime, pushNotifier, redis));
   }
 
   if (aiStore && aiOrchestrator) {

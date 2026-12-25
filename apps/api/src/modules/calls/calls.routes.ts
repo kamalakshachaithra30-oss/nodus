@@ -8,9 +8,11 @@ import {
   UpdateCallPrivacySchema,
   type SfuStatusResponse,
 } from "@nodus/shared-types";
+import type { Redis } from "ioredis";
 import { AppError } from "../../lib/errors.js";
 import type { PushNotifier } from "../../lib/push-notifications.js";
 import { sendSuccess } from "../../lib/http.js";
+import { createRateLimiter } from "../../middleware/rateLimit.js";
 import { validate } from "../../middleware/validate.js";
 import type { RealtimeHub } from "../../realtime/socket-server.js";
 import type { CallsStore } from "../../repositories/calls-store.js";
@@ -25,10 +27,18 @@ export function createCallsRouter(
   callsStore: CallsStore,
   authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
   getRealtime: () => RealtimeHub | null,
-  pushNotifier?: PushNotifier
+  pushNotifier?: PushNotifier,
+  redis: Redis | null = null
 ) {
   const router = Router();
   const ringTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const callInitLimit = createRateLimiter({
+    keyPrefix: "call_init",
+    max: 12,
+    windowMs: 60_000,
+    redis,
+    keyBy: "user",
+  });
 
   const clearRingTimer = (callId: string) => {
     const t = ringTimers.get(callId);
@@ -113,6 +123,7 @@ export function createCallsRouter(
   router.post(
     "/",
     authenticate,
+    callInitLimit,
     validate({ body: InitiateCallSchema }),
     async (req, res, next) => {
       try {
@@ -140,9 +151,13 @@ export function createCallsRouter(
                 call.mediaKind === "video" ? "Incoming video call" : "Incoming voice call",
               body: callerName,
               channelId: "nodus_calls",
+              tag: `call:${call.id}`,
+              threadId: call.conversationId,
               data: {
                 type: "call_invite",
                 callId: call.id,
+                conversationId: call.conversationId,
+                mediaKind: call.mediaKind,
                 title: callerName,
               },
             });
@@ -213,8 +228,10 @@ export function createCallsRouter(
             endReason: req.body?.reason,
           });
           clearRingTimer(call.id);
+          // Notify BOTH participants (including the actor's other devices) so multi-device
+          // sessions stop ringing immediately when answered/declined/ended on another phone.
           const notify = [call.initiatorUserId, call.peerUserId].filter(
-            (x): x is string => Boolean(x && x !== req.auth!.userId)
+            (x): x is string => Boolean(x)
           );
           getRealtime()?.emitToUsers(notify, event, { call, byUserId: req.auth!.userId });
           sendSuccess(res, { call });

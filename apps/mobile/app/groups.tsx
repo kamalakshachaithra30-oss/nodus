@@ -6,6 +6,7 @@ import {
   Pressable,
   RefreshControl,
   ScrollView,
+  Share,
   StyleSheet,
   Switch,
   Text,
@@ -13,8 +14,13 @@ import {
   View,
 } from "react-native";
 import { useRouter } from "expo-router";
-import { ChevronLeft, Link2, Plus, UsersRound, X } from "lucide-react-native";
-import type { GroupCategory, GroupRecord } from "@nodus/shared-types";
+import { ChevronLeft, Info, Link2, LogOut, Plus, Share2, UsersRound, X } from "lucide-react-native";
+import type {
+  GroupCategory,
+  GroupInvitationRecord,
+  GroupMemberRecord,
+  GroupRecord,
+} from "@nodus/shared-types";
 import { GlassCard } from "@/components/GlassCard";
 import { GradientScreen } from "@/components/GradientScreen";
 import { useAuth } from "@/context/AuthContext";
@@ -43,6 +49,12 @@ export default function MobileGroupsScreen() {
   // Join by Invite modal
   const [joinOpen, setJoinOpen] = useState(false);
   const [inviteCode, setInviteCode] = useState("");
+
+  // Group Info / Members / Invite / Leave modal
+  const [selectedGroup, setSelectedGroup] = useState<GroupRecord | null>(null);
+  const [members, setMembers] = useState<GroupMemberRecord[]>([]);
+  const [loadingMembers, setLoadingMembers] = useState(false);
+  const [generatedInvite, setGeneratedInvite] = useState<string | null>(null);
 
   const loadGroups = useCallback(async () => {
     if (!session) return;
@@ -122,6 +134,80 @@ export default function MobileGroupsScreen() {
     }
   };
 
+  const openGroupInfo = async (group: GroupRecord) => {
+    setSelectedGroup(group);
+    setMembers([]);
+    setGeneratedInvite(null);
+    if (!session) return;
+    setLoadingMembers(true);
+    try {
+      const res = await mobileApiRequest<{ members: GroupMemberRecord[] }>(
+        `/api/v1/groups/${group.id}/members`,
+        { token: session.access_token, deviceId }
+      );
+      setMembers(res.members);
+    } catch {
+      // Offline
+    } finally {
+      setLoadingMembers(false);
+    }
+  };
+
+  const handleGenerateInvite = async () => {
+    if (!session || !selectedGroup) return;
+    setBusy(true);
+    try {
+      const res = await mobileApiRequest<{ invitation: GroupInvitationRecord }>(
+        `/api/v1/groups/${selectedGroup.id}/invitations`,
+        {
+          method: "POST",
+          token: session.access_token,
+          deviceId,
+          body: { expiresInHours: 168 },
+        }
+      );
+      if (res.invitation.token) {
+        setGeneratedInvite(res.invitation.token);
+      }
+    } catch (err) {
+      Alert.alert(
+        "Invite failed",
+        err instanceof Error ? err.message : "You may not have permission to invite members."
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLeaveGroup = (group: GroupRecord) => {
+    Alert.alert("Leave group?", `Leave "${group.name}"?`, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Leave",
+        style: "destructive",
+        onPress: () => {
+          if (!session) return;
+          void mobileApiRequest(`/api/v1/groups/${group.id}/leave`, {
+            method: "POST",
+            token: session.access_token,
+            deviceId,
+          })
+            .then(() => {
+              setSelectedGroup(null);
+              void loadGroups();
+              void refreshInbox();
+            })
+            .catch((err: unknown) => {
+              Alert.alert(
+                "Could not leave",
+                err instanceof Error ? err.message : "Error leaving group."
+              );
+            });
+        },
+      },
+    ]);
+  };
+
   return (
     <GradientScreen>
       <View style={styles.container}>
@@ -186,6 +272,13 @@ export default function MobileGroupsScreen() {
                       </Text>
                     ) : null}
                   </View>
+                  <Pressable
+                    onPress={() => void openGroupInfo(item)}
+                    style={[styles.infoBtn, { backgroundColor: tokens.inputBg }]}
+                    hitSlop={6}
+                  >
+                    <Info size={16} color={tokens.textSecondary} />
+                  </Pressable>
                 </View>
               </GlassCard>
             </Pressable>
@@ -280,6 +373,118 @@ export default function MobileGroupsScreen() {
           </View>
         </View>
       </Modal>
+      {/* Group Info Modal */}
+      <Modal
+        visible={Boolean(selectedGroup)}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setSelectedGroup(null)}
+      >
+        <View style={styles.backdrop}>
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: tokens.isDark ? "#0f172a" : "#ffffff",
+                borderColor: tokens.glassBorder,
+                maxHeight: "82%",
+              },
+            ]}
+          >
+            {selectedGroup && (
+              <>
+                <View style={styles.modalHeader}>
+                  <Text style={[styles.modalTitle, { color: tokens.textPrimary }]} numberOfLines={1}>
+                    {selectedGroup.name}
+                  </Text>
+                  <Pressable onPress={() => setSelectedGroup(null)}>
+                    <X size={20} color={tokens.textMuted} />
+                  </Pressable>
+                </View>
+                <Text style={[styles.sub, { color: tokens.textMuted }]}>
+                  {selectedGroup.category} · {selectedGroup.memberCount} members · Your role: {selectedGroup.myRole}
+                </Text>
+                {selectedGroup.description ? (
+                  <Text style={[styles.desc, { color: tokens.textSecondary }]}>
+                    {selectedGroup.description}
+                  </Text>
+                ) : null}
+
+                <Pressable
+                  disabled={busy}
+                  onPress={() => void handleGenerateInvite()}
+                  style={[styles.submitBtn, { backgroundColor: tokens.accent.soft }]}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <Link2 size={15} color={tokens.accent.main} />
+                    <Text style={[styles.submitText, { color: tokens.accent.main, fontSize: 13 }]}>
+                      Generate 7-Day Invite Code
+                    </Text>
+                  </View>
+                </Pressable>
+
+                {generatedInvite && (
+                  <View style={{ gap: 6 }}>
+                    <Text
+                      selectable
+                      style={[
+                        styles.input,
+                        {
+                          color: tokens.textPrimary,
+                          backgroundColor: tokens.inputBg,
+                          borderColor: tokens.glassBorder,
+                          fontFamily: "monospace",
+                          fontSize: 11,
+                        },
+                      ]}
+                    >
+                      {generatedInvite}
+                    </Text>
+                    <Pressable
+                      onPress={() =>
+                        void Share.share({
+                          message: `Join "${selectedGroup.name}" on Nodus using invite code:\n${generatedInvite}`,
+                        })
+                      }
+                      style={[styles.pillBtn, { alignSelf: "flex-start", backgroundColor: tokens.accent.main, borderColor: tokens.accent.main }]}
+                    >
+                      <Share2 size={14} color="#fff" />
+                      <Text style={[styles.pillText, { color: "#fff" }]}>Share Invite</Text>
+                    </Pressable>
+                  </View>
+                )}
+
+                <Text style={[styles.sub, { color: tokens.textPrimary, fontWeight: "700", marginTop: 4 }]}>
+                  Members ({loadingMembers ? "..." : members.length})
+                </Text>
+                <ScrollView style={{ maxHeight: 190 }}>
+                  {members.map((m) => (
+                    <View key={m.userId} style={styles.memberRow}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.name, { color: tokens.textPrimary, fontSize: 14 }]}>
+                          {m.displayName}
+                        </Text>
+                        <Text style={[styles.sub, { color: tokens.textMuted }]}>@{m.username}</Text>
+                      </View>
+                      <Text style={[styles.roleBadge, { color: tokens.accent.main, borderColor: tokens.glassBorder }]}>
+                        {m.role}
+                      </Text>
+                    </View>
+                  ))}
+                </ScrollView>
+
+                <Pressable
+                  onPress={() => handleLeaveGroup(selectedGroup)}
+                  style={[styles.leaveBtn, { borderColor: tokens.danger }]}
+                >
+                  <LogOut size={15} color={tokens.danger} />
+                  <Text style={[styles.pillText, { color: tokens.danger }]}>Leave Group</Text>
+                </Pressable>
+              </>
+            )}
+          </View>
+        </View>
+      </Modal>
     </GradientScreen>
   );
 }
@@ -311,4 +516,8 @@ const styles = StyleSheet.create({
   switchLabel: { fontSize: 14, fontWeight: "500" },
   submitBtn: { borderRadius: 14, paddingVertical: 13, alignItems: "center" },
   submitText: { color: "#fff", fontWeight: "700", fontSize: 15 },
+  infoBtn: { width: 34, height: 34, borderRadius: 17, alignItems: "center", justifyContent: "center" },
+  memberRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: "rgba(148,163,184,0.2)" },
+  roleBadge: { fontSize: 11, fontWeight: "700", textTransform: "capitalize", borderWidth: 1, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2 },
+  leaveBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderWidth: 1, borderRadius: 12, paddingVertical: 10 },
 });

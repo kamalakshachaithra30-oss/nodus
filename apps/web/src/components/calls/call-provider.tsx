@@ -76,10 +76,15 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
 
   const [active, setActive] = useState<ActiveCallState | null>(null);
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
   const [selectedSinkId, setSelectedSinkId] = useState<string>("");
+  const socketRef = useRef(socket);
+  socketRef.current = socket;
+  const sessionTokenRef = useRef<string | null>(session?.access_token ?? null);
+  sessionTokenRef.current = session?.access_token ?? null;
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
@@ -89,10 +94,13 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const pendingIceRef = useRef<Array<{ callId: string; candidate: RTCIceCandidateInit }>>([]);
   const pendingOfferRef = useRef<{ callId: string; fromUserId: string; sdp: string } | null>(null);
   const pendingAcceptedRef = useRef<{ callId: string; byUserId: string } | null>(null);
   const activeCallIdRef = useRef<string | null>(null);
+  const iceRestartedRef = useRef<boolean>(false);
+  const hasTurnRef = useRef<boolean>(false);
+  const connectedOnceRef = useRef<boolean>(false);
   const statsTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const durationTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const ringTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -113,6 +121,10 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     pendingOfferRef.current = null;
     pendingAcceptedRef.current = null;
     activeCallIdRef.current = null;
+    iceRestartedRef.current = false;
+    hasTurnRef.current = false;
+    connectedOnceRef.current = false;
+    setAudioBlocked(false);
 
     screenTrackRef.current?.stop();
     screenTrackRef.current = null;
@@ -138,7 +150,14 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         remoteAudioRef.current.srcObject = remoteStreamRef.current;
       }
       remoteAudioRef.current.muted = false;
-      void remoteAudioRef.current.play().catch(() => {});
+      remoteAudioRef.current
+        .play()
+        .then(() => setAudioBlocked(false))
+        .catch((err: unknown) => {
+          if (err && typeof err === "object" && "name" in err && err.name === "NotAllowedError") {
+            setAudioBlocked(true);
+          }
+        });
     }
     const localPreview = screenPreviewStreamRef.current ?? localStreamRef.current;
     if (localVideoRef.current && localPreview) {
@@ -155,12 +174,27 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const flushPendingIce = useCallback(async (pc: RTCPeerConnection) => {
+  const emitSignal = useCallback((payload: CallSignalPayload) => {
+    const activeSocket = socketRef.current;
+    if (!activeSocket || !activeSocket.connected) return;
+    activeSocket.emit(
+      CALL_SOCKET_EVENTS.SIGNAL,
+      payload,
+      (ack?: { ok?: boolean; error?: string }) => {
+        if (ack && ack.ok === false && ack.error) {
+          console.warn("[Nodus Call] Signal rejected:", ack.error, payload.signal.type);
+        }
+      }
+    );
+  }, []);
+
+  const flushPendingIce = useCallback(async (pc: RTCPeerConnection, callId: string) => {
     if (!pc.remoteDescription || pendingIceRef.current.length === 0) return;
-    const queued = pendingIceRef.current.splice(0, pendingIceRef.current.length);
-    for (const candidate of queued) {
+    const queued = pendingIceRef.current.filter((item) => item.callId === callId);
+    pendingIceRef.current = pendingIceRef.current.filter((item) => item.callId !== callId);
+    for (const item of queued) {
       try {
-        await pc.addIceCandidate(candidate);
+        await pc.addIceCandidate(item.candidate);
       } catch {
         // Ignore stale candidate
       }
@@ -168,37 +202,48 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const sendOffer = useCallback(
-    async (pc: RTCPeerConnection, callId: string, targetUserId: string) => {
-      if (!socket) return;
-      const offer = await pc.createOffer();
+    async (
+      pc: RTCPeerConnection,
+      callId: string,
+      targetUserId: string,
+      opts?: { iceRestart?: boolean }
+    ) => {
+      const offer = await pc.createOffer({
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: true,
+        ...(opts?.iceRestart ? { iceRestart: true } : {}),
+      });
       await pc.setLocalDescription(offer);
-      socket.emit(CALL_SOCKET_EVENTS.SIGNAL, {
+      emitSignal({
         callId,
         targetUserId,
         signal: { type: "offer", sdp: offer.sdp },
-      } satisfies CallSignalPayload);
+      });
     },
-    [socket]
+    [emitSignal]
   );
 
   const handleRemoteOffer = useCallback(
     async (pc: RTCPeerConnection, callId: string, fromUserId: string, sdp: string) => {
-      if (!socket) return;
-      // Handle glare safely when both sides send offers simultaneously
+      // Polite-peer glare resolution when both peers send offers simultaneously
       if (pc.signalingState === "have-local-offer") {
+        const isPolite = Boolean(user?.id && user.id < fromUserId);
+        if (!isPolite) {
+          return;
+        }
         await pc.setLocalDescription({ type: "rollback" }).catch(() => {});
       }
       await pc.setRemoteDescription({ type: "offer", sdp });
-      await flushPendingIce(pc);
+      await flushPendingIce(pc, callId);
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      socket.emit(CALL_SOCKET_EVENTS.SIGNAL, {
+      emitSignal({
         callId,
         targetUserId: fromUserId,
         signal: { type: "answer", sdp: answer.sdp },
-      } satisfies CallSignalPayload);
+      });
     },
-    [socket, flushPendingIce]
+    [user?.id, emitSignal, flushPendingIce]
   );
 
   // Re-attach media elements whenever switching between minimized/compact/expanded views
@@ -329,22 +374,102 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     }, 3000);
   }, []);
 
+  const sanitizeIceServers = (raw: RTCIceServer[]): RTCIceServer[] => {
+    const schemeRe = /^(stuns?|turns?):/i;
+    const valid: RTCIceServer[] = [];
+    for (const entry of raw) {
+      const urls = (Array.isArray(entry.urls) ? entry.urls : [entry.urls])
+        .map((u) => (typeof u === "string" ? u.trim() : ""))
+        .filter((u) => schemeRe.test(u));
+      if (urls.length === 0) continue;
+      valid.push({
+        ...entry,
+        urls: urls.length === 1 ? urls[0]! : urls,
+      });
+    }
+    if (valid.length === 0) {
+      return [
+        {
+          urls: [
+            "stun:stun.l.google.com:19302",
+            "stun:stun1.l.google.com:19302",
+            "stun:stun2.l.google.com:19302",
+          ],
+        },
+      ];
+    }
+    return valid;
+  };
+
   const createPeerConnection = useCallback(
-    async (callId: string, targetUserId: string): Promise<RTCPeerConnection> => {
-      let iceServers: RTCIceServer[] = [];
-      if (session) {
+    async (
+      callId: string,
+      targetUserId: string,
+      isInitiator: boolean
+    ): Promise<RTCPeerConnection> => {
+      let iceServers: RTCIceServer[] = sanitizeIceServers([]);
+      let hasTurn = false;
+      const activeToken = sessionTokenRef.current;
+      if (activeToken) {
         try {
           const ice = await apiRequest<IceConfigurationResponse>("/api/v1/nearby/ice-servers", {
-            token: session.access_token,
+            token: activeToken,
           });
-          iceServers = ice.iceServers as RTCIceServer[];
+          iceServers = sanitizeIceServers(ice.iceServers as RTCIceServer[]);
+          hasTurn = Boolean(ice.hasTurn);
         } catch {
-          // Local host candidates still work on compatible LANs
+          // Fall back to public STUN servers above
         }
       }
+      hasTurnRef.current = hasTurn;
 
       const pc = new RTCPeerConnection({ iceServers });
       remoteStreamRef.current = new MediaStream();
+
+      const markConnected = () => {
+        if (ringTimeoutRef.current) {
+          clearTimeout(ringTimeoutRef.current);
+          ringTimeoutRef.current = null;
+        }
+        iceRestartedRef.current = false;
+        setActive((prev) => (prev ? { ...prev, statusLabel: "Connected" } : prev));
+        attachStreams();
+        if (!durationTimerRef.current) {
+          durationTimerRef.current = setInterval(() => {
+            setActive((prev) => (prev ? { ...prev, durationSec: prev.durationSec + 1 } : prev));
+          }, 1000);
+        }
+        startStatsPolling(pc);
+        if (!connectedOnceRef.current) {
+          connectedOnceRef.current = true;
+          const tok = sessionTokenRef.current;
+          if (tok) {
+            void apiRequest(`/api/v1/calls/${callId}/connected`, {
+              method: "POST",
+              token: tok,
+            }).catch(() => {});
+          }
+        }
+      };
+
+      const handleConnectionFailure = () => {
+        if (isInitiator && !iceRestartedRef.current && pc.signalingState === "stable") {
+          iceRestartedRef.current = true;
+          setActive((prev) =>
+            prev ? { ...prev, statusLabel: "Reconnecting...", quality: "reconnecting" } : prev
+          );
+          void sendOffer(pc, callId, targetUserId, { iceRestart: true }).catch(() => {
+            setActive((prev) => (prev ? { ...prev, statusLabel: "Connection failed" } : prev));
+          });
+          return;
+        }
+        setActive((prev) => (prev ? { ...prev, statusLabel: "Connection failed" } : prev));
+        toast.error(
+          hasTurnRef.current
+            ? "Call media connection failed. Check your network and try again."
+            : "Call media connection failed (TURN relay is not configured on the server — required for Wi-Fi ↔ mobile data or strict NATs)."
+        );
+      };
 
       pc.ontrack = (ev) => {
         const remote = remoteStreamRef.current ?? new MediaStream();
@@ -366,8 +491,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       };
 
       pc.onicecandidate = (ev) => {
-        if (ev.candidate && socket) {
-          const payload: CallSignalPayload = {
+        if (ev.candidate) {
+          emitSignal({
             callId,
             targetUserId,
             signal: {
@@ -378,43 +503,39 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                 sdpMLineIndex: ev.candidate.sdpMLineIndex,
               },
             },
-          };
-          socket.emit(CALL_SOCKET_EVENTS.SIGNAL, payload);
+          });
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        const iceState = pc.iceConnectionState;
+        if (iceState === "connected" || iceState === "completed") {
+          markConnected();
+        } else if (iceState === "disconnected") {
+          setActive((prev) =>
+            prev ? { ...prev, statusLabel: "Reconnecting...", quality: "reconnecting" } : prev
+          );
+        } else if (iceState === "failed") {
+          handleConnectionFailure();
         }
       };
 
       pc.onconnectionstatechange = () => {
         if (pc.connectionState === "connected") {
-          if (ringTimeoutRef.current) {
-            clearTimeout(ringTimeoutRef.current);
-            ringTimeoutRef.current = null;
-          }
-          setActive((prev) => (prev ? { ...prev, statusLabel: "Connected" } : prev));
-          if (!durationTimerRef.current) {
-            durationTimerRef.current = setInterval(() => {
-              setActive((prev) => (prev ? { ...prev, durationSec: prev.durationSec + 1 } : prev));
-            }, 1000);
-          }
-          startStatsPolling(pc);
-          if (session) {
-            void apiRequest(`/api/v1/calls/${callId}/connected`, {
-              method: "POST",
-              token: session.access_token,
-            }).catch(() => {});
-          }
+          markConnected();
         } else if (pc.connectionState === "disconnected") {
           setActive((prev) =>
             prev ? { ...prev, statusLabel: "Reconnecting...", quality: "reconnecting" } : prev
           );
         } else if (pc.connectionState === "failed") {
-          toast.error("Call media connection failed (TURN relay may be needed on this network).");
+          handleConnectionFailure();
         }
       };
 
       pcRef.current = pc;
       return pc;
     },
-    [session, socket, attachStreams, startStatsPolling]
+    [attachStreams, emitSignal, sendOffer, startStatsPolling]
   );
 
   const captureMedia = useCallback(async (video: boolean): Promise<MediaStream> => {
@@ -442,6 +563,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         toast.error("Finish the active call first.");
         return;
       }
+      let createdCallId: string | null = null;
       try {
         const stream = await captureMedia(params.mediaKind === "video");
         localStreamRef.current = stream;
@@ -457,6 +579,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             route: "internet_webrtc",
           },
         });
+        createdCallId = call.id;
 
         setActive({
           call,
@@ -492,7 +615,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           }).catch(() => {});
         }, 45_000);
 
-        const pc = await createPeerConnection(call.id, params.peerUserId);
+        const pc = await createPeerConnection(call.id, params.peerUserId, true);
         stream.getTracks().forEach((t) => pc.addTrack(t, stream));
         activeCallIdRef.current = call.id;
         attachStreams();
@@ -506,6 +629,14 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (err) {
         cleanupMedia();
+        setActive(null);
+        if (createdCallId) {
+          void apiRequest(`/api/v1/calls/${createdCallId}/end`, {
+            method: "POST",
+            token: session.access_token,
+            body: { reason: "setup_failed" },
+          }).catch(() => {});
+        }
         toast.error(err instanceof Error ? err.message : "Could not start call.");
       }
     },
@@ -513,7 +644,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   );
 
   const acceptIncoming = useCallback(async () => {
-    if (!active || !session || !socket) return;
+    if (!active || !session) return;
+    if (!socketRef.current?.connected) {
+      toast.error("Reconnecting to call server. Please try again in a moment.");
+      return;
+    }
     const callId = active.call.id;
     const initiatorUserId = active.call.initiatorUserId;
     try {
@@ -523,7 +658,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
 
       // CRITICAL: Create PeerConnection & attach local tracks BEFORE calling /accept,
       // because /accept immediately triggers call:accepted -> caller's SDP offer.
-      const pc = await createPeerConnection(callId, initiatorUserId);
+      const pc = await createPeerConnection(callId, initiatorUserId, false);
       stream.getTracks().forEach((t) => pc.addTrack(t, stream));
       activeCallIdRef.current = callId;
       setActive((prev) =>
@@ -552,12 +687,15 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     } catch (err) {
       cleanupMedia();
       setActive(null);
+      void apiRequest(`/api/v1/calls/${callId}/decline`, {
+        method: "POST",
+        token: session.access_token,
+      }).catch(() => {});
       toast.error(err instanceof Error ? err.message : "Microphone/camera permission denied.");
     }
   }, [
     active,
     session,
-    socket,
     captureMedia,
     createPeerConnection,
     attachStreams,
@@ -601,7 +739,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   };
 
   const toggleVideo = async () => {
-    if (!active || !pcRef.current || !socket) return;
+    if (!active || !pcRef.current) return;
     const peerId =
       active.direction === "outgoing" ? active.call.peerUserId : active.call.initiatorUserId;
     if (!peerId) return;
@@ -621,13 +759,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       if (!vTrack) return;
       localStreamRef.current?.addTrack(vTrack);
       pcRef.current.addTrack(vTrack, localStreamRef.current ?? camStream);
-      const offer = await pcRef.current.createOffer();
-      await pcRef.current.setLocalDescription(offer);
-      socket.emit(CALL_SOCKET_EVENTS.SIGNAL, {
-        callId: active.call.id,
-        targetUserId: peerId,
-        signal: { type: "offer", sdp: offer.sdp },
-      } satisfies CallSignalPayload);
+      await sendOffer(pcRef.current, active.call.id, peerId);
       setActive((prev) => (prev ? { ...prev, videoEnabled: true } : prev));
       attachStreams();
     } catch {
@@ -636,7 +768,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   };
 
   const toggleScreenShare = async () => {
-    if (!active || !pcRef.current || !socket) return;
+    if (!active || !pcRef.current) return;
     const peerId =
       active.direction === "outgoing" ? active.call.peerUserId : active.call.initiatorUserId;
     if (!peerId) return;
@@ -664,13 +796,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         await sender.replaceTrack(sTrack);
       } else {
         pcRef.current.addTrack(sTrack, display);
-        const offer = await pcRef.current.createOffer();
-        await pcRef.current.setLocalDescription(offer);
-        socket.emit(CALL_SOCKET_EVENTS.SIGNAL, {
-          callId: active.call.id,
-          targetUserId: peerId,
-          signal: { type: "offer", sdp: offer.sdp },
-        } satisfies CallSignalPayload);
+        await sendOffer(pcRef.current, active.call.id, peerId);
       }
       sTrack.onended = () => {
         screenTrackRef.current = null;
@@ -774,7 +900,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     }) => {
       const pc = pcRef.current;
       if (!pc) {
-        // Buffer early offer/ICE frames instead of silently dropping them
+        // Buffer early offer/ICE frames tagged with callId instead of silently dropping them
         if (payload.signal.type === "offer" && payload.signal.sdp) {
           pendingOfferRef.current = {
             callId: payload.callId,
@@ -782,8 +908,14 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             sdp: payload.signal.sdp,
           };
         } else if (payload.signal.type === "ice" && payload.signal.candidate) {
-          pendingIceRef.current.push(payload.signal.candidate);
+          pendingIceRef.current.push({
+            callId: payload.callId,
+            candidate: payload.signal.candidate,
+          });
         }
+        return;
+      }
+      if (activeCallIdRef.current && payload.callId !== activeCallIdRef.current) {
         return;
       }
       try {
@@ -792,17 +924,20 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         } else if (payload.signal.type === "answer" && payload.signal.sdp) {
           if (pc.signalingState === "have-local-offer") {
             await pc.setRemoteDescription({ type: "answer", sdp: payload.signal.sdp });
-            await flushPendingIce(pc);
+            await flushPendingIce(pc, payload.callId);
           }
         } else if (payload.signal.type === "ice" && payload.signal.candidate) {
           if (pc.remoteDescription) {
             await pc.addIceCandidate(payload.signal.candidate);
           } else {
-            pendingIceRef.current.push(payload.signal.candidate);
+            pendingIceRef.current.push({
+              callId: payload.callId,
+              candidate: payload.signal.candidate,
+            });
           }
         }
-      } catch {
-        // Ignore stale signaling frame
+      } catch (err) {
+        console.warn("[Nodus Call] Ignored signaling frame error:", err);
       }
     };
 
@@ -845,6 +980,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   return (
     <CallContext.Provider value={value}>
       {children}
+      {/* Always-mounted remote audio sink so incoming calls unlock audio cleanly across views */}
+      <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
       {active && (
         <div
@@ -856,8 +993,6 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                 : "fixed bottom-4 left-4 right-4 z-[90] transition-all sm:left-auto sm:w-[440px]"
           }
         >
-          {/* Dedicated always-mounted audio element so voice calls work even when minimized */}
-          <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
           <div
             ref={stageRef}
             className={`glass-panel-strong flex flex-col gap-3 shadow-2xl ${
@@ -1024,7 +1159,22 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                 </button>
               </div>
             ) : (
-              <div className="flex items-center justify-center gap-2">
+              <div className="flex flex-col gap-2">
+                {audioBlocked && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      remoteAudioRef.current
+                        ?.play()
+                        .then(() => setAudioBlocked(false))
+                        .catch(() => {});
+                    }}
+                    className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-amber-500/90 py-1.5 text-xs font-semibold text-black"
+                  >
+                    <Volume2 className="h-3.5 w-3.5" /> Tap to enable call audio
+                  </button>
+                )}
+                <div className="flex items-center justify-center gap-2">
                 <button
                   type="button"
                   onClick={toggleAudio}
@@ -1093,6 +1243,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                 >
                   <PhoneOff className="h-4 w-4" /> End
                 </button>
+                </div>
               </div>
             )}
           </div>
