@@ -145,11 +145,15 @@ export function createCallsRouter(
             fromUserId: req.auth!.userId,
           });
           if (pushNotifier) {
-            const callerName = recipientCall.peerDisplayName ?? "Incoming call";
+            const callerName =
+              recipientCall.peerDisplayName?.trim() ||
+              (recipientCall.peerUsername?.trim() ? `@${recipientCall.peerUsername.trim()}` : "") ||
+              "Nodus Contact";
+            const kindLabel =
+              call.mediaKind === "video" ? "Incoming video call" : "Incoming voice call";
             void pushNotifier.notifyUsers([call.peerUserId], {
-              title:
-                call.mediaKind === "video" ? "Incoming video call" : "Incoming voice call",
-              body: callerName,
+              title: callerName,
+              body: kindLabel,
               channelId: "nodus_calls",
               tag: `call:${call.id}`,
               threadId: call.conversationId,
@@ -158,7 +162,7 @@ export function createCallsRouter(
                 callId: call.id,
                 conversationId: call.conversationId,
                 mediaKind: call.mediaKind,
-                title: callerName,
+                callerName,
               },
             });
           }
@@ -186,7 +190,10 @@ export function createCallsRouter(
                   });
                 }
                 if (pushNotifier && missedCall.peerUserId) {
-                  const callerName = recipientCall.peerDisplayName ?? "Caller";
+                  const callerName =
+                    recipientCall.peerDisplayName?.trim() ||
+                    (recipientCall.peerUsername?.trim() ? `@${recipientCall.peerUsername.trim()}` : "") ||
+                    "Nodus Contact";
                   void pushNotifier.notifyUsers([missedCall.peerUserId], {
                     title:
                       missedCall.mediaKind === "video"
@@ -201,7 +208,7 @@ export function createCallsRouter(
                       callId: missedCall.id,
                       conversationId: missedCall.conversationId,
                       mediaKind: missedCall.mediaKind,
-                      title: callerName,
+                      callerName,
                     },
                   });
                 }
@@ -270,7 +277,10 @@ export function createCallsRouter(
             if (isMissedPush && call.peerUserId && call.peerUserId !== req.auth!.userId) {
               const peerCall =
                 (await callsStore.getCall(call.id, call.peerUserId).catch(() => null)) ?? call;
-              const callerName = peerCall.peerDisplayName ?? "Caller";
+              const callerName =
+                peerCall.peerDisplayName?.trim() ||
+                (peerCall.peerUsername?.trim() ? `@${peerCall.peerUsername.trim()}` : "") ||
+                "Nodus Contact";
               void pushNotifier.notifyUsers([call.peerUserId], {
                 title: call.mediaKind === "video" ? "Missed video call" : "Missed voice call",
                 body: `From ${callerName}`,
@@ -282,7 +292,7 @@ export function createCallsRouter(
                   callId: call.id,
                   conversationId: call.conversationId,
                   mediaKind: call.mediaKind,
-                  title: callerName,
+                  callerName,
                 },
               });
             }

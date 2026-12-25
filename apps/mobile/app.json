@@ -2,7 +2,7 @@
   "expo": {
     "name": "Nodus",
     "slug": "nodus",
-    "version": "1.3.6",
+    "version": "1.3.7",
     "icon": "./assets/icon.png",
     "orientation": "portrait",
     "scheme": "nodus",
@@ -30,7 +30,7 @@
     },
     "android": {
       "package": "app.nodus.mobile",
-      "versionCode": 15,
+      "versionCode": 16,
       "googleServicesFile": "./google-services.json",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",

@@ -3,6 +3,7 @@ import { Image, Pressable, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
 import {
+  ArrowLeft,
   Bluetooth,
   Camera,
   ChevronDown,
@@ -37,6 +38,16 @@ try {
   RTCViewComp = null;
 }
 
+function getInitials(name: string): string {
+  const clean = name.trim().replace(/^@/, "");
+  if (!clean) return "NC";
+  const parts = clean.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]![0] ?? ""}${parts[1]![0] ?? ""}`.toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase();
+}
+
 function formatDuration(sec: number): string {
   const m = Math.floor(sec / 60).toString().padStart(2, "0");
   const s = (sec % 60).toString().padStart(2, "0");
@@ -57,17 +68,46 @@ export default function ActiveCallScreen() {
     toggleSpeakerHint,
   } = useMobileCalls();
 
+  const goBackSafely = () => {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace("/(tabs)/chats");
+    }
+  };
+
   if (!activeCall) {
     return (
       <GradientScreen>
         <SafeAreaView style={styles.emptyWrap}>
-          <Text style={[styles.peerName, { color: tokens.textPrimary }]}>No active call</Text>
-          <Pressable
-            onPress={() => router.back()}
-            style={[styles.backPill, { backgroundColor: tokens.accent.main }]}
+          <View
+            style={[
+              styles.emptyCard,
+              {
+                backgroundColor: tokens.isDark ? "rgba(15,23,42,0.88)" : "rgba(255,255,255,0.94)",
+                borderColor: tokens.glassBorder,
+              },
+            ]}
           >
-            <Text style={styles.whiteText}>Go Back</Text>
-          </Pressable>
+            <View style={[styles.emptyIconRing, { backgroundColor: tokens.accent.soft }]}>
+              <PhoneOff size={30} color={tokens.accent.main} />
+            </View>
+            <Text style={[styles.emptyTitle, { color: tokens.textPrimary }]}>No active call</Text>
+            <Text style={[styles.emptySubtitle, { color: tokens.textMuted }]}>
+              Voice and video calls you start or answer in Nodus will appear here.
+            </Text>
+            <Pressable
+              onPress={goBackSafely}
+              style={({ pressed }) => [
+                styles.backPill,
+                { backgroundColor: tokens.accent.main },
+                pressed && { opacity: 0.86 },
+              ]}
+            >
+              <ArrowLeft size={17} color="#fff" />
+              <Text style={styles.whiteText}>Go Back</Text>
+            </Pressable>
+          </View>
         </SafeAreaView>
       </GradientScreen>
     );
@@ -106,20 +146,35 @@ export default function ActiveCallScreen() {
             <View style={{ flex: 1 }} />
           </View>
           <View style={styles.topInfo}>
+            <View style={styles.kindPill}>
+              <Text style={styles.kindPillText}>
+                {activeCall.status === "Incoming"
+                  ? activeCall.call.mediaKind === "video"
+                    ? "INCOMING VIDEO CALL"
+                    : "INCOMING VOICE CALL"
+                  : activeCall.call.mediaKind === "video"
+                    ? "VIDEO CALL · ENCRYPTED"
+                    : "VOICE CALL · ENCRYPTED"}
+              </Text>
+            </View>
             {!showRemoteVideo && (
-              <View style={[styles.avatar, { backgroundColor: tokens.accent.soft, borderColor: tokens.glassBorder }]}>
-                {activeCall.peerAvatarUrl ? (
-                  <Image source={{ uri: activeCall.peerAvatarUrl }} style={styles.avatarImg} />
-                ) : (
-                  <Text style={[styles.avatarText, { color: tokens.accent.main }]}>
-                    {activeCall.peerName.slice(0, 2).toUpperCase()}
-                  </Text>
-                )}
+              <View style={[styles.avatarRing, { borderColor: tokens.accent.main }]}>
+                <View style={[styles.avatar, { backgroundColor: tokens.accent.soft, borderColor: tokens.glassBorder }]}>
+                  {activeCall.peerAvatarUrl ? (
+                    <Image source={{ uri: activeCall.peerAvatarUrl }} style={styles.avatarImg} />
+                  ) : (
+                    <Text style={[styles.avatarText, { color: tokens.accent.main }]}>
+                      {getInitials(activeCall.peerName)}
+                    </Text>
+                  )}
+                </View>
               </View>
             )}
-            <Text style={styles.peerName}>{activeCall.peerName}</Text>
+            <Text style={styles.peerName} numberOfLines={2}>
+              {activeCall.peerName}
+            </Text>
             <View style={styles.statusRow}>
-              <Signal size={14} color="#a5b4fc" />
+              <Signal size={14} color="#93c5fd" />
               <Text style={styles.statusText}>
                 {activeCall.status}
                 {activeCall.durationSec > 0 ? ` · ${formatDuration(activeCall.durationSec)}` : ""}
@@ -149,14 +204,28 @@ export default function ActiveCallScreen() {
           )}
 
           {activeCall.direction === "incoming" && activeCall.status === "Incoming" ? (
-            <View style={styles.incomingBar}>
-              <Pressable onPress={() => void declineIncoming()} style={[styles.roundBtnLg, { backgroundColor: "#ef4444" }]}>
-                <PhoneOff size={28} color="#fff" />
-                <Text style={styles.btnLabel}>Decline</Text>
+            <View style={styles.incomingCard}>
+              <Pressable
+                onPress={() => void declineIncoming()}
+                style={({ pressed }) => [
+                  styles.actionPill,
+                  { backgroundColor: "#ef4444" },
+                  pressed && { opacity: 0.86 },
+                ]}
+              >
+                <PhoneOff size={20} color="#fff" />
+                <Text style={styles.actionPillText}>Decline</Text>
               </Pressable>
-              <Pressable onPress={() => void acceptIncoming()} style={[styles.roundBtnLg, { backgroundColor: "#22c55e" }]}>
-                <Phone size={28} color="#fff" />
-                <Text style={styles.btnLabel}>Accept</Text>
+              <Pressable
+                onPress={() => void acceptIncoming()}
+                style={({ pressed }) => [
+                  styles.actionPill,
+                  { backgroundColor: "#22c55e" },
+                  pressed && { opacity: 0.86 },
+                ]}
+              >
+                <Phone size={20} color="#fff" />
+                <Text style={styles.actionPillText}>Answer</Text>
               </Pressable>
             </View>
           ) : (
@@ -244,17 +313,66 @@ export default function ActiveCallScreen() {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#050814" },
   overlay: { flex: 1, justifyContent: "space-between", paddingHorizontal: 20, paddingVertical: 20 },
-  emptyWrap: { flex: 1, alignItems: "center", justifyContent: "center", gap: 16 },
-  backPill: { borderRadius: 999, paddingHorizontal: 20, paddingVertical: 10 },
-  whiteText: { color: "#fff", fontWeight: "700" },
+  emptyWrap: { flex: 1, alignItems: "center", justifyContent: "center", paddingHorizontal: 24 },
+  emptyCard: {
+    width: "100%",
+    maxWidth: 340,
+    borderRadius: 24,
+    borderWidth: 1,
+    paddingHorizontal: 24,
+    paddingVertical: 30,
+    alignItems: "center",
+    gap: 12,
+  },
+  emptyIconRing: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 4,
+  },
+  emptyTitle: { fontSize: 22, fontWeight: "800", textAlign: "center" },
+  emptySubtitle: { fontSize: 14, lineHeight: 20, textAlign: "center", marginBottom: 8 },
+  backPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    borderRadius: 14,
+    paddingHorizontal: 24,
+    paddingVertical: 13,
+    width: "100%",
+  },
+  whiteText: { color: "#fff", fontWeight: "700", fontSize: 15 },
   topBar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   minimizeBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: "rgba(255,255,255,0.14)", alignItems: "center", justifyContent: "center" },
-  topInfo: { alignItems: "center", gap: 8, marginTop: 12 },
-  avatar: { width: 108, height: 108, borderRadius: 54, borderWidth: 2, alignItems: "center", justifyContent: "center", marginBottom: 8, overflow: "hidden" },
+  topInfo: { alignItems: "center", gap: 10, marginTop: 8 },
+  kindPill: {
+    borderRadius: 999,
+    backgroundColor: "rgba(30,41,59,0.78)",
+    borderWidth: 1,
+    borderColor: "rgba(148,163,184,0.28)",
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    marginBottom: 8,
+  },
+  kindPillText: { color: "#93c5fd", fontSize: 11, fontWeight: "800", letterSpacing: 0.8 },
+  avatarRing: {
+    width: 124,
+    height: 124,
+    borderRadius: 62,
+    borderWidth: 2,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(37,99,235,0.12)",
+    marginBottom: 6,
+  },
+  avatar: { width: 106, height: 106, borderRadius: 53, borderWidth: 1, alignItems: "center", justifyContent: "center", overflow: "hidden" },
   avatarImg: { width: "100%", height: "100%" },
   avatarText: { fontSize: 36, fontWeight: "800" },
   routeHint: { textAlign: "center", color: "#94a3b8", fontSize: 11, textTransform: "capitalize" },
-  peerName: { fontSize: 26, fontWeight: "800", color: "#fff" },
+  peerName: { fontSize: 28, fontWeight: "800", color: "#fff", textAlign: "center" },
   statusRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   statusText: { fontSize: 14, color: "#cbd5e1", fontWeight: "600" },
   kindLabel: { fontSize: 12, color: "#94a3b8" },
@@ -262,9 +380,27 @@ const styles = StyleSheet.create({
   errorBannerText: { color: "#fecaca", fontSize: 12, textAlign: "center", lineHeight: 17 },
   pipWrap: { position: "absolute", right: 16, bottom: 130, width: 112, height: 156, borderRadius: 16, overflow: "hidden", borderWidth: 2, borderColor: "rgba(255,255,255,0.35)", backgroundColor: "#0f172a" },
   pipVideo: { width: "100%", height: "100%" },
-  incomingBar: { flexDirection: "row", justifyContent: "space-around", paddingBottom: 24 },
-  roundBtnLg: { width: 78, height: 78, borderRadius: 39, alignItems: "center", justifyContent: "center", gap: 4 },
-  btnLabel: { color: "#fff", fontSize: 11, fontWeight: "700" },
+  incomingCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 14,
+    backgroundColor: "rgba(15,23,42,0.82)",
+    borderRadius: 28,
+    borderWidth: 1,
+    borderColor: "rgba(148,163,184,0.22)",
+    padding: 14,
+    marginBottom: 16,
+  },
+  actionPill: {
+    flex: 1,
+    height: 54,
+    borderRadius: 999,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
+  actionPillText: { color: "#fff", fontSize: 16, fontWeight: "700" },
   controlsWrap: { gap: 10, paddingBottom: 16 },
   controlsRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-evenly", backgroundColor: "rgba(15,23,42,0.72)", borderRadius: 28, paddingVertical: 14, paddingHorizontal: 8 },
   ctrlBtn: { width: 52, height: 52, borderRadius: 26, alignItems: "center", justifyContent: "center" },

@@ -152,21 +152,23 @@ export const ConversationRow = memo(function ConversationRow({
         >
           <GlassCard padding={13}>
             <View style={styles.row}>
-              <View style={[styles.avatar, { backgroundColor: tokens.accent.soft }]}>
-                {avatarUri ? (
-                  <Image source={{ uri: avatarUri }} style={styles.avatarImg} />
-                ) : isGroup ? (
-                  <UsersRound size={20} color={tokens.accent.main} />
-                ) : (
-                  <Text style={[styles.avatarText, { color: tokens.accent.main }]}>
-                    {name.slice(0, 2).toUpperCase()}
-                  </Text>
-                )}
+              <View style={styles.avatarWrap}>
+                <View style={[styles.avatar, { backgroundColor: tokens.accent.soft }]}>
+                  {avatarUri ? (
+                    <Image source={{ uri: avatarUri }} style={styles.avatarImg} />
+                  ) : isGroup ? (
+                    <UsersRound size={20} color={tokens.accent.main} />
+                  ) : (
+                    <Text style={[styles.avatarText, { color: tokens.accent.main }]}>
+                      {name.slice(0, 2).toUpperCase()}
+                    </Text>
+                  )}
+                </View>
                 {!isGroup && isOnline && (
                   <View
                     style={[
                       styles.onlineDot,
-                      { borderColor: tokens.isDark ? "#0b1120" : "#f8fafc" },
+                      { borderColor: tokens.isDark ? "#0d1527" : "#ffffff" },
                     ]}
                   />
                 )}
@@ -265,6 +267,11 @@ const styles = StyleSheet.create({
   rightHint: { flexDirection: "row", alignItems: "center", gap: 6 },
   hintLabel: { fontSize: 12, fontWeight: "700" },
   row: { flexDirection: "row", alignItems: "center", gap: 12 },
+  avatarWrap: {
+    width: 46,
+    height: 46,
+    position: "relative",
+  },
   avatar: {
     width: 46,
     height: 46,
@@ -277,11 +284,11 @@ const styles = StyleSheet.create({
   avatarText: { fontWeight: "700", fontSize: 15 },
   onlineDot: {
     position: "absolute",
-    right: 0,
-    bottom: 0,
-    width: 12,
-    height: 12,
-    borderRadius: 6,
+    right: -3,
+    bottom: -3,
+    width: 13,
+    height: 13,
+    borderRadius: 6.5,
     backgroundColor: "#22c55e",
     borderWidth: 2,
   },

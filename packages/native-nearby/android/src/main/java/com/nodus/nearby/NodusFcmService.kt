@@ -60,9 +60,28 @@ class NodusFcmService : FirebaseMessagingService() {
     nm.cancel(NodusCallActionReceiver.callNotificationId(callId))
   }
 
+  private fun isGenericCallLabel(value: String): Boolean {
+    val trimmed = value.trim()
+    return trimmed.isEmpty() ||
+      trimmed.equals("Incoming voice call", ignoreCase = true) ||
+      trimmed.equals("Incoming video call", ignoreCase = true) ||
+      trimmed.equals("Incoming call", ignoreCase = true) ||
+      trimmed.equals("Missed voice call", ignoreCase = true) ||
+      trimmed.equals("Missed video call", ignoreCase = true) ||
+      trimmed.equals("Missed call", ignoreCase = true) ||
+      trimmed.equals("Caller", ignoreCase = true)
+  }
+
+  private fun resolveCallerName(data: Map<String, String>): String {
+    data["callerName"]?.trim()?.takeIf { !isGenericCallLabel(it) }?.let { return it }
+    data["body"]?.trim()?.removePrefix("From ")?.trim()?.takeIf { !isGenericCallLabel(it) }?.let { return it }
+    data["title"]?.trim()?.takeIf { !isGenericCallLabel(it) }?.let { return it }
+    return "Nodus Contact"
+  }
+
   private fun handleMissedCall(data: Map<String, String>) {
     val callId = data["callId"] ?: return
-    val callerName = data["title"] ?: "Caller"
+    val callerName = resolveCallerName(data)
     val mediaKind = data["mediaKind"] ?: "audio"
 
     // Clean up any active ringing notification first
@@ -96,7 +115,7 @@ class NodusFcmService : FirebaseMessagingService() {
 
   private fun handleIncomingCall(data: Map<String, String>) {
     val callId = data["callId"] ?: return
-    val callerName = data["title"] ?: "Incoming call"
+    val callerName = resolveCallerName(data)
     val mediaKind = data["mediaKind"] ?: "audio"
 
     // 1. Register with Android Telecom ConnectionService
@@ -146,8 +165,9 @@ class NodusFcmService : FirebaseMessagingService() {
     val kindLabel = if (mediaKind == "video") "Incoming video call" else "Incoming voice call"
     val notification = NotificationCompat.Builder(applicationContext, CHANNEL_CALLS)
       .setSmallIcon(applicationInfo.icon)
-      .setContentTitle(kindLabel)
-      .setContentText(callerName)
+      .setContentTitle(callerName)
+      .setContentText(kindLabel)
+      .setSubText("Nodus")
       .setCategory(NotificationCompat.CATEGORY_CALL)
       .setPriority(NotificationCompat.PRIORITY_MAX)
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)

@@ -7,9 +7,18 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { Alert, PermissionsAndroid, Platform } from "react-native";
+import {
+  Modal,
+  PermissionsAndroid,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { useRouter } from "expo-router";
 import * as Notifications from "expo-notifications";
+import { AlertCircle, PhoneOff, RefreshCw, ShieldAlert } from "lucide-react-native";
 import {
   CALL_SOCKET_EVENTS,
   classifyCallQuality,
@@ -101,6 +110,14 @@ interface CallContextValue {
   toggleSpeakerHint: () => void;
 }
 
+type CallNoticeKind = "ended" | "reconnecting" | "permission" | "error";
+
+interface CallNoticeState {
+  kind: CallNoticeKind;
+  title: string;
+  message: string;
+}
+
 const CallContext = createContext<CallContextValue | null>(null);
 
 async function requestCallPermissions(wantVideo: boolean): Promise<boolean> {
@@ -121,7 +138,12 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   conversationsRef.current = conversations;
 
   const [active, setActive] = useState<ActiveMobileCall | null>(null);
+  const [notice, setNotice] = useState<CallNoticeState | null>(null);
   const webrtcAvailable = Boolean(getWebRtc()?.RTCPeerConnection);
+
+  const showNotice = useCallback((kind: CallNoticeKind, title: string, message: string) => {
+    setNotice({ kind, title, message });
+  }, []);
 
   const socketRef = useRef(socket);
   socketRef.current = socket;
@@ -539,25 +561,30 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     }) => {
       const rtc = getWebRtc();
       if (!rtc) {
-        Alert.alert(
+        showNotice(
+          "error",
           "WebRTC Unavailable",
-          "Native voice/video calls require a compiled Nodus dev/release build with react-native-webrtc."
+          "Native voice and video calls require a compiled Nodus dev/release build with react-native-webrtc."
         );
         return;
       }
       if (!tokenRef.current || !userId) {
-        Alert.alert("Sign in required", "Please sign in to place a call.");
+        showNotice("error", "Sign in required", "Please sign in to place a call.");
         return;
       }
       if (active) {
-        Alert.alert("Call active", "End the current call before starting a new one.");
+        showNotice("ended", "Call active", "End the current call before starting a new one.");
         return;
       }
 
       const wantVideo = params.mediaKind === "video";
       const ok = await requestCallPermissions(wantVideo);
       if (!ok) {
-        Alert.alert("Permission required", "Allow microphone (and camera for video calls) to call.");
+        showNotice(
+          "permission",
+          "Permission required",
+          "Allow microphone (and camera for video calls) to place a call."
+        );
         return;
       }
 
@@ -649,10 +676,14 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             body: { reason: "setup_failed" },
           }).catch(() => {});
         }
-        Alert.alert("Call failed", err instanceof Error ? err.message : "Could not start call.");
+        showNotice(
+          "error",
+          "Call failed",
+          err instanceof Error ? err.message : "Could not start call."
+        );
       }
     },
-    [active, userId, deviceId, router, createPeerConnection, cleanupMedia, sendOffer]
+    [active, userId, deviceId, router, createPeerConnection, cleanupMedia, sendOffer, showNotice]
   );
 
   const declineCallById = useCallback(
@@ -678,7 +709,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       const rtc = getWebRtc();
       if (!rtc || !tokenRef.current) return;
       if (!socketRef.current?.connected) {
-        Alert.alert("Reconnecting", "Reconnecting to the call server. Please try again in a moment.");
+        showNotice(
+          "reconnecting",
+          "Reconnecting",
+          "Reconnecting to the call server. Please try again in a moment."
+        );
         return;
       }
       const callId = call.id;
@@ -689,7 +724,11 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
 
       const ok = await requestCallPermissions(wantVideo);
       if (!ok) {
-        Alert.alert("Permission required", "Allow microphone/camera permission to answer this call.");
+        showNotice(
+          "permission",
+          "Permission required",
+          "Allow microphone and camera permissions to answer this call."
+        );
         return;
       }
 
@@ -741,10 +780,14 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
             deviceId,
           }).catch(() => {});
         }
-        Alert.alert("Could not answer", err instanceof Error ? err.message : "Error accepting call.");
+        showNotice(
+          "error",
+          "Could not answer",
+          err instanceof Error ? err.message : "Something went wrong while accepting the call."
+        );
       }
     },
-    [deviceId, createPeerConnection, handleRemoteOffer, cleanupMedia]
+    [deviceId, createPeerConnection, handleRemoteOffer, cleanupMedia, showNotice]
   );
 
   const hydrateIncomingCall = useCallback(
@@ -764,7 +807,15 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           { token: tokenRef.current, deviceId }
         );
         if (call.state !== "RINGING") {
-          Alert.alert("Call ended", `This call is already ${call.state.toLowerCase()}.`);
+          const niceState =
+            call.state === "ACCEPTED" || call.state === "CONNECTED"
+              ? "This call was already accepted on another device."
+              : call.state === "MISSED"
+                ? "This call was missed before you answered."
+                : call.state === "DECLINED"
+                  ? "This call was already declined."
+                  : `This call has already ${call.state.toLowerCase()}.`;
+          showNotice("ended", "Call ended", niceState);
           return;
         }
         const peerId =
@@ -778,12 +829,12 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           convMatch?.peer?.displayName ||
           "";
         if (!peerName && peerId) {
-          peerName = (await getCachedPeerDisplayName(userId, peerId)) ?? "Incoming call";
+          peerName = (await getCachedPeerDisplayName(userId, peerId)) ?? "Nodus Contact";
         }
         activeCallIdRef.current = call.id;
         setActive({
           call,
-          peerName: peerName || "Incoming call",
+          peerName: peerName || "Nodus Contact",
           peerAvatarUrl: convMatch?.peer?.avatarUrl ?? null,
           direction: call.initiatorUserId === userId ? "outgoing" : "incoming",
           status: call.initiatorUserId === userId ? "Ringing" : "Incoming",
@@ -809,7 +860,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         // Call no longer available or user offline
       }
     },
-    [userId, deviceId, router, active?.call, acceptCallRecord]
+    [userId, deviceId, router, active?.call, acceptCallRecord, showNotice]
   );
 
   const acceptIncoming = useCallback(async () => {
@@ -873,7 +924,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
 
     const ok = await requestCallPermissions(true);
     if (!ok) {
-      Alert.alert("Permission required", "Allow camera permission to enable video.");
+      showNotice("permission", "Permission required", "Allow camera permission to enable video.");
       return;
     }
     try {
@@ -895,9 +946,9 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           : prev
       );
     } catch {
-      Alert.alert("Camera error", "Could not start camera.");
+      showNotice("error", "Camera error", "Could not start the camera. Please try again.");
     }
-  }, [active, sendOffer]);
+  }, [active, sendOffer, showNotice]);
 
   const switchCamera = useCallback(() => {
     const tracks = localStreamRef.current?.getVideoTracks?.() ?? [];
@@ -940,7 +991,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       );
       if (match?.peer?.displayName) return match.peer.displayName;
       if (match?.peer?.username) return `@${match.peer.username}`;
-      return "Incoming call";
+      return "Nodus Contact";
     };
 
     const onInvite = (payload: { call: CallSessionRecord; fromUserId: string }) => {
@@ -973,13 +1024,14 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       void Notifications.scheduleNotificationAsync({
         identifier: `call:${payload.call.id}`,
         content: {
-          title: payload.call.mediaKind === "video" ? "Incoming video call" : "Incoming voice call",
-          body: peerName,
+          title: peerName,
+          body: payload.call.mediaKind === "video" ? "Incoming video call" : "Incoming voice call",
           categoryIdentifier: "nodus_call_invite",
           data: {
             callId: payload.call.id,
             conversationId: payload.call.conversationId,
             mediaKind: payload.call.mediaKind,
+            callerName: peerName,
             type: "call_invite",
           },
           ...(Platform.OS === "android" ? { channelId: "nodus_calls" } : {}),
@@ -987,7 +1039,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         trigger: null,
       }).catch(() => {});
       router.push("/call");
-      if (!payload.call.peerDisplayName?.trim() && peerName === "Incoming call") {
+      if (!payload.call.peerDisplayName?.trim() && peerName === "Nodus Contact") {
         void getCachedPeerDisplayName(userId, payload.fromUserId).then((cachedName) => {
           if (!cachedName) return;
           setActive((prev) =>
@@ -1159,8 +1211,125 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     ]
   );
 
-  return <CallContext.Provider value={value}>{children}</CallContext.Provider>;
+  const noticeAccent =
+    notice?.kind === "reconnecting"
+      ? "#38bdf8"
+      : notice?.kind === "permission"
+        ? "#f59e0b"
+        : notice?.kind === "error"
+          ? "#ef4444"
+          : "#94a3b8";
+
+  const noticeIconBg =
+    notice?.kind === "reconnecting"
+      ? "rgba(56,189,248,0.16)"
+      : notice?.kind === "permission"
+        ? "rgba(245,158,11,0.16)"
+        : notice?.kind === "error"
+          ? "rgba(239,68,68,0.16)"
+          : "rgba(148,163,184,0.16)";
+
+  return (
+    <CallContext.Provider value={value}>
+      {children}
+      <Modal
+        visible={Boolean(notice)}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => setNotice(null)}
+      >
+        <View style={noticeStyles.backdrop}>
+          <View style={noticeStyles.card}>
+            <View style={[noticeStyles.iconCircle, { backgroundColor: noticeIconBg }]}>
+              {notice?.kind === "reconnecting" ? (
+                <RefreshCw size={24} color={noticeAccent} />
+              ) : notice?.kind === "permission" ? (
+                <ShieldAlert size={24} color={noticeAccent} />
+              ) : notice?.kind === "error" ? (
+                <AlertCircle size={24} color={noticeAccent} />
+              ) : (
+                <PhoneOff size={24} color={noticeAccent} />
+              )}
+            </View>
+            <Text style={noticeStyles.title}>{notice?.title}</Text>
+            <Text style={noticeStyles.message}>{notice?.message}</Text>
+            <Pressable
+              onPress={() => setNotice(null)}
+              style={({ pressed }) => [
+                noticeStyles.button,
+                pressed && { opacity: 0.85 },
+              ]}
+            >
+              <Text style={noticeStyles.buttonText}>OK</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+    </CallContext.Provider>
+  );
 }
+
+const noticeStyles = StyleSheet.create({
+  backdrop: {
+    flex: 1,
+    backgroundColor: "rgba(3,7,18,0.72)",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 28,
+  },
+  card: {
+    width: "100%",
+    maxWidth: 340,
+    backgroundColor: "#0f172a",
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: "rgba(148,163,184,0.22)",
+    paddingHorizontal: 24,
+    paddingVertical: 26,
+    alignItems: "center",
+    gap: 10,
+    shadowColor: "#000",
+    shadowOpacity: 0.45,
+    shadowRadius: 20,
+    shadowOffset: { width: 0, height: 10 },
+    elevation: 16,
+  },
+  iconCircle: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 4,
+  },
+  title: {
+    color: "#f8fafc",
+    fontSize: 19,
+    fontWeight: "800",
+    textAlign: "center",
+  },
+  message: {
+    color: "#94a3b8",
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: "center",
+    marginBottom: 8,
+  },
+  button: {
+    width: "100%",
+    height: 46,
+    borderRadius: 14,
+    backgroundColor: "#2563eb",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  buttonText: {
+    color: "#ffffff",
+    fontSize: 15,
+    fontWeight: "700",
+  },
+});
 
 export function useMobileCalls() {
   const ctx = useContext(CallContext);
