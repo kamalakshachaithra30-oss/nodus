@@ -85,12 +85,22 @@ async function main() {
     logger.info({ port: env.PORT, env: env.NODE_ENV }, "Nodus API & Socket.IO server listening");
   });
 
+  let shuttingDown = false;
   const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info({ signal }, "Shutting down Nodus API gracefully");
-    await realtime?.close();
+    const forceExit = setTimeout(() => process.exit(0), 5000);
+    forceExit.unref?.();
+    await realtime?.close().catch(() => {});
     server.close(async () => {
-      await pool?.end();
-      redis?.disconnect();
+      await pool?.end().catch(() => {});
+      if (redis) {
+        await redis.quit().catch(() => {
+          redis.disconnect();
+        });
+      }
+      clearTimeout(forceExit);
       process.exit(0);
     });
   };
