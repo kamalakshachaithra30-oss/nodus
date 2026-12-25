@@ -202,10 +202,6 @@ function ChatsContent() {
         const cached = await loadCachedMessages(db, userId, convId);
         if (cached.length > 0) {
           setMessages(cached);
-          window.setTimeout(
-            () => timelineEndRef.current?.scrollIntoView({ behavior: "auto" }),
-            30
-          );
         }
       }
 
@@ -245,10 +241,6 @@ function ChatsContent() {
           }
           setNextCursor(json.meta?.cursor ?? null);
           setHasMore(Boolean(json.meta?.hasMore));
-          window.setTimeout(
-            () => timelineEndRef.current?.scrollIntoView({ behavior: "auto" }),
-            40
-          );
         }
 
         const pinned = await apiRequest<{ messages: MessageRecord[] }>(
@@ -373,10 +365,6 @@ function ChatsContent() {
           }
           return [...prev, message];
         });
-        window.setTimeout(
-          () => timelineEndRef.current?.scrollIntoView({ behavior: "smooth" }),
-          40
-        );
         if (message.senderId !== userId) {
           socket.emit(SOCKET_EVENTS.MESSAGE_READ, {
             conversationId: activeId,
@@ -701,10 +689,6 @@ function ChatsContent() {
       }
       return [...prev, savedLocal];
     });
-    window.setTimeout(
-      () => timelineEndRef.current?.scrollIntoView({ behavior: "smooth" }),
-      20
-    );
 
     // 2. Adaptive route selection (Direct WebRTC P2P → Cloud → Offline outbox)
     const peerId = activeConversation?.peer?.id ?? null;
@@ -1445,8 +1429,10 @@ function ChatsContent() {
                 </div>
               )}
 
-              {/* Scrollable Timeline */}
-              <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-4 space-y-1.5">
+              {/* Scrollable Timeline — flex-col-reverse anchors origin natively at the bottom
+                  with zero JS auto-scroll when typing bubble or new messages appear. */}
+              <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 sm:px-4 flex flex-col-reverse">
+                <div className="flex flex-col justify-end space-y-1.5">
                 {hasMore && (
                   <div className="flex justify-center pb-2">
                     <Button
@@ -1559,6 +1545,7 @@ function ChatsContent() {
                   )}
                 </AnimatePresence>
                 <div ref={timelineEndRef} />
+                </div>
               </div>
 
               {/* Message Composer */}

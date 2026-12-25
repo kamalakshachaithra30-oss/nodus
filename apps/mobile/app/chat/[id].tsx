@@ -112,7 +112,6 @@ export default function ChatDetailScreen() {
     id ? getCachedMessagesSync(id).sort(compareMessagesChronologically) : []
   );
   const initialScrolledRef = useRef(false);
-  const prevTypingRef = useRef(false);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -326,16 +325,6 @@ export default function ChatDetailScreen() {
     initialScrolledRef.current = false;
   }, [id]);
 
-  // Keep the waving three-dot typing bubble visible if the user is already near the bottom
-  // (never hijack scroll when scrolled up reading older messages).
-  useEffect(() => {
-    const justStarted = isTyping && !prevTypingRef.current;
-    prevTypingRef.current = isTyping;
-    if (justStarted && isNearBottomRef.current && !searchOpen) {
-      setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 40);
-    }
-  }, [isTyping, searchOpen]);
-
   useEffect(() => {
     if (!id) return;
     void reload();
@@ -360,9 +349,7 @@ export default function ChatDetailScreen() {
         if (ev.message.senderId !== user?.id) {
           markConversationRead(id, ev.message.id);
         }
-        if (isNearBottomRef.current) {
-          setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 40);
-        } else if (isBrandNew && ev.message.senderId !== user?.id) {
+        if (!isNearBottomRef.current && isBrandNew && ev.message.senderId !== user?.id) {
           setNewWhileAway((n) => n + 1);
         }
       } else if (ev.type === "message_deleted") {
@@ -499,7 +486,6 @@ export default function ChatDetailScreen() {
     try {
       const created = await sendMessage(id, trimmed, activeReplyId);
       mergeMessage(created);
-      setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 40);
     } catch (err) {
       setText(trimmed);
       if (user) void saveDraft(user.id, id, trimmed);

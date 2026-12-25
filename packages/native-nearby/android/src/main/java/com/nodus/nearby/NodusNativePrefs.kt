@@ -57,7 +57,7 @@ object NodusNativePrefs {
   private fun prefs(context: Context) =
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-  fun saveAuthSession(context: Context, apiUrl: String, accessToken: String, deviceId: String, appVersion: String = "1.3.5") {
+  fun saveAuthSession(context: Context, apiUrl: String, accessToken: String, deviceId: String, appVersion: String = "1.3.6") {
     prefs(context).edit()
       .putString(KEY_API_URL, apiUrl.trimEnd('/'))
       .putString(KEY_ACCESS_TOKEN, accessToken)
@@ -301,7 +301,7 @@ object NodusNativePrefs {
    */
   fun postPushTokenAsync(context: Context, fcmToken: String) {
     val deviceId = getDeviceId(context) ?: return
-    val appVersion = prefs(context).getString(KEY_APP_VERSION, "1.3.5") ?: "1.3.5"
+    val appVersion = prefs(context).getString(KEY_APP_VERSION, "1.3.6") ?: "1.3.6"
     if (fcmToken.isBlank()) return
     val body = JSONObject().apply {
       put("deviceId", deviceId)
