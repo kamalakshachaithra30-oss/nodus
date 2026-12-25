@@ -63,14 +63,23 @@ export class SupabaseReleaseStorage implements ReleaseStorageAdapter {
       this.bucketReady = true;
       return;
     }
-    const { error: createErr } = await admin.storage.createBucket(bucketName, {
+    const baseOpts = {
       public: false,
-      fileSizeLimit: this.env.ANDROID_MAX_APK_SIZE_BYTES,
       allowedMimeTypes: [
         "application/vnd.android.package-archive",
         "application/octet-stream",
       ],
+    };
+    let { error: createErr } = await admin.storage.createBucket(bucketName, {
+      ...baseOpts,
+      fileSizeLimit: this.env.ANDROID_MAX_APK_SIZE_BYTES,
     });
+    // Supabase Free tier rejects bucket fileSizeLimit > 50 MB ("maximum allowed size").
+    // Fall back to omitting fileSizeLimit so Supabase applies the project's max limit.
+    if (createErr && /maximum allowed size|file size limit/i.test(createErr.message)) {
+      const retry = await admin.storage.createBucket(bucketName, baseOpts);
+      createErr = retry.error;
+    }
     if (createErr && !/already exists/i.test(createErr.message)) {
       throw new AppError(
         500,
