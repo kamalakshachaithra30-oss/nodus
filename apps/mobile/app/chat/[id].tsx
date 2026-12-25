@@ -111,6 +111,8 @@ export default function ChatDetailScreen() {
   const [messages, setMessages] = useState<MessageRecord[]>(() =>
     id ? getCachedMessagesSync(id).sort(compareMessagesChronologically) : []
   );
+  const initialScrolledRef = useRef(false);
+  const prevTypingRef = useRef(false);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -321,6 +323,20 @@ export default function ChatDetailScreen() {
   }, [id, getLocalConversationMessages, syncConversationMessages, activeConv?.unreadCount, user?.id]);
 
   useEffect(() => {
+    initialScrolledRef.current = false;
+  }, [id]);
+
+  // Keep the waving three-dot typing bubble visible if the user is already near the bottom
+  // (never hijack scroll when scrolled up reading older messages).
+  useEffect(() => {
+    const justStarted = isTyping && !prevTypingRef.current;
+    prevTypingRef.current = isTyping;
+    if (justStarted && isNearBottomRef.current && !searchOpen) {
+      setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 40);
+    }
+  }, [isTyping, searchOpen]);
+
+  useEffect(() => {
     if (!id) return;
     void reload();
     joinConversation(id);
@@ -371,6 +387,16 @@ export default function ChatDetailScreen() {
       } else if (ev.type === "message_pinned") {
         setMessages((prev) =>
           prev.map((m) => (m.id === ev.messageId ? { ...m, isPinned: ev.isPinned } : m))
+        );
+      } else if (ev.type === "receipt_update") {
+        const idSet = new Set(ev.messageIds);
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (!idSet.has(m.id) && !idSet.has(m.clientMsgId)) return m;
+            if (ev.state === "read") return { ...m, deliveryStatus: "read" };
+            if (m.deliveryStatus === "read") return m;
+            return { ...m, deliveryStatus: "delivered" };
+          })
         );
       }
     });
@@ -887,12 +913,18 @@ export default function ChatDetailScreen() {
             data={timelineRows}
             keyExtractor={(item) => item.key}
             renderItem={renderTimelineItem}
-            contentContainerStyle={styles.list}
+            contentContainerStyle={[styles.list, styles.listGrow]}
             initialNumToRender={20}
             maxToRenderPerBatch={15}
             windowSize={11}
             removeClippedSubviews={Platform.OS === "android"}
             maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+            onContentSizeChange={() => {
+              if (!initialScrolledRef.current && timelineRows.length > 0 && !searchOpen) {
+                initialScrolledRef.current = true;
+                listRef.current?.scrollToEnd({ animated: false });
+              }
+            }}
             onScrollToIndexFailed={({ index }) => {
               listRef.current?.scrollToOffset({ offset: Math.max(0, index * 64), animated: true });
             }}
@@ -1526,6 +1558,7 @@ const styles = StyleSheet.create({
   },
   syncBannerText: { color: "#fde68a", fontSize: 11, fontWeight: "600" },
   list: { paddingVertical: 12, gap: 1 },
+  listGrow: { flexGrow: 1, justifyContent: "flex-end" },
   datePillWrap: { alignItems: "center", marginVertical: 10 },
   datePill: { borderRadius: 999, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 4 },
   datePillText: { fontSize: 11, fontWeight: "700" },

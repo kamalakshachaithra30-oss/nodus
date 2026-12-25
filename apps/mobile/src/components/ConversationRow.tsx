@@ -133,7 +133,16 @@ export const ConversationRow = memo(function ConversationRow({
         </View>
       </View>
 
-      <Animated.View style={{ transform: [{ translateX }] }} {...panResponder.panHandlers}>
+      <Animated.View
+        style={[
+          styles.foregroundCard,
+          {
+            backgroundColor: tokens.isDark ? "#0d1527" : "#ffffff",
+            transform: [{ translateX }],
+          },
+        ]}
+        {...panResponder.panHandlers}
+      >
         <Pressable
           onPress={() => onOpen(item, name)}
           onLongPress={() => {
@@ -244,6 +253,7 @@ export const ConversationRow = memo(function ConversationRow({
 
 const styles = StyleSheet.create({
   swipeWrap: { position: "relative", borderRadius: 16, overflow: "hidden" },
+  foregroundCard: { borderRadius: 16 },
   hintsRow: {
     ...StyleSheet.absoluteFillObject,
     flexDirection: "row",

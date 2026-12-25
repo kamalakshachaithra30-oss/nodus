@@ -58,6 +58,7 @@ import {
   dismissConversationNotifications,
   markRemoteNotificationReceived,
   setActiveNotificationConversation,
+  setAppForegroundNotificationState,
   showIncomingMessageNotification,
   updateAppBadgeCount,
 } from "@/lib/notifications";
@@ -261,6 +262,26 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       );
       setConversations(normalized);
       await upsertConversations(userId, normalized);
+      // Confirm delivery (double grey ticks, NEVER read!) for any incoming preview
+      // message received & stored on this device that the server still lists as server_stored.
+      const toAckDelivered = normalized
+        .filter(
+          (c) =>
+            c.lastMessage &&
+            c.lastMessage.senderId !== userId &&
+            c.lastMessage.deliveryStatus === "server_stored"
+        )
+        .map((c) => c.lastMessage!.id);
+      if (toAckDelivered.length > 0) {
+        void enqueuePendingDeliveryAck(userId, toAckDelivered, "cloud")
+          .then(() => {
+            if (tokenRef.current && deviceId) {
+              return flushPendingDeliveryAcks(userId, tokenRef.current, deviceId);
+            }
+            return 0;
+          })
+          .catch(() => {});
+      }
     } catch {
       // Offline — continue showing cached SQLite conversations
     }
@@ -366,6 +387,19 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           });
         }
         const delta = await pullDeltaMessages(userId, activeToken, deviceId);
+        // Ensure any non-self inbox preview message still marked server_stored also sends
+        // a genuine recipient-device delivery ACK (turns sender ticks to double grey).
+        const missedDeliveredIds = conversationsRef.current
+          .filter(
+            (c) =>
+              c.lastMessage &&
+              c.lastMessage.senderId !== userId &&
+              c.lastMessage.deliveryStatus === "server_stored"
+          )
+          .map((c) => c.lastMessage!.id);
+        if (missedDeliveredIds.length > 0) {
+          await enqueuePendingDeliveryAck(userId, missedDeliveredIds, "cloud").catch(() => {});
+        }
         await flushPendingDeliveryAcks(userId, activeToken, deviceId).catch(() => 0);
         // Flush queued offline conversation preferences (pin/archive/mute/mark-unread)
         const pendingPrefs = await loadPendingConvPrefs(userId).catch(() => []);
@@ -684,11 +718,17 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       }
     }, 25_000);
 
+    // Initialize foreground flag for native FCM suppression logic
+    setAppForegroundNotificationState(AppState.currentState === "active");
+
     const appSub = AppState.addEventListener("change", (state) => {
-      if (state === "active") void syncNow();
+      const isActive = state === "active";
+      setAppForegroundNotificationState(isActive);
+      if (isActive) void syncNow();
     });
 
     return () => {
+      setAppForegroundNotificationState(false);
       clearTimeout(fallbackSyncTimer);
       if (inboxRefreshTimerRef.current) {
         clearTimeout(inboxRefreshTimerRef.current);

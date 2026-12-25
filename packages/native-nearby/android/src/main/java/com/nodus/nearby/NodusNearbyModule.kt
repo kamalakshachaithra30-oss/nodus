@@ -400,6 +400,11 @@ class NodusNearbyModule : Module() {
       true
     }
 
+    AsyncFunction("setAppForegroundNative") { inForeground: Boolean ->
+      NodusNativePrefs.setAppInForeground(context, inForeground)
+      true
+    }
+
     AsyncFunction("claimMessageNotifiedNative") { messageId: String ->
       NodusNativePrefs.claimMessageNotificationId(context, messageId)
     }

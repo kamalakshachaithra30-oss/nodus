@@ -13,6 +13,7 @@ import {
 
 interface NativeNotifHelper {
   setActiveConversationNative?(conversationId: string | null): Promise<boolean>;
+  setAppForegroundNative?(inForeground: boolean): Promise<boolean>;
   claimMessageNotifiedNative?(messageId: string): Promise<boolean>;
   dismissNativeConversationNotifications?(conversationId: string): Promise<boolean>;
   dismissNativeCallNotification?(callId: string): Promise<boolean>;
@@ -41,6 +42,16 @@ const handledResponseKeys = new Set<string>();
 export function setActiveNotificationConversation(conversationId: string | null): void {
   activeConversationId = conversationId;
   void getNativeNotif()?.setActiveConversationNative?.(conversationId)?.catch(() => {});
+}
+
+export function setAppForegroundNotificationState(inForeground: boolean): void {
+  const mod = getNativeNotif();
+  void mod?.setAppForegroundNative?.(inForeground)?.catch(() => {});
+  if (!inForeground) {
+    void mod?.setActiveConversationNative?.(null)?.catch(() => {});
+  } else if (activeConversationId) {
+    void mod?.setActiveConversationNative?.(activeConversationId)?.catch(() => {});
+  }
 }
 
 /**

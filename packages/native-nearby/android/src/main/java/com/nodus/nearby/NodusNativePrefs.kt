@@ -29,6 +29,7 @@ object NodusNativePrefs {
   private const val KEY_DEVICE_ID = "device_id"
   private const val KEY_APP_VERSION = "app_version"
   private const val KEY_ACTIVE_CONV_ID = "active_conversation_id"
+  private const val KEY_APP_FOREGROUND = "app_in_foreground"
   private const val KEY_NOTIFIED_IDS = "notified_msg_ids"
   private const val KEY_PENDING_REPLIES = "pending_native_replies"
   private const val KEY_CONV_NOTIF_PREFIX = "conv_notif_ids_"
@@ -56,7 +57,7 @@ object NodusNativePrefs {
   private fun prefs(context: Context) =
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-  fun saveAuthSession(context: Context, apiUrl: String, accessToken: String, deviceId: String, appVersion: String = "1.3.0") {
+  fun saveAuthSession(context: Context, apiUrl: String, accessToken: String, deviceId: String, appVersion: String = "1.3.5") {
     prefs(context).edit()
       .putString(KEY_API_URL, apiUrl.trimEnd('/'))
       .putString(KEY_ACCESS_TOKEN, accessToken)
@@ -70,6 +71,7 @@ object NodusNativePrefs {
       .remove(KEY_ACCESS_TOKEN)
       .remove(KEY_DEVICE_ID)
       .remove(KEY_ACTIVE_CONV_ID)
+      .putBoolean(KEY_APP_FOREGROUND, false)
       .apply()
   }
 
@@ -89,6 +91,14 @@ object NodusNativePrefs {
 
   fun getActiveConversationId(context: Context): String? =
     prefs(context).getString(KEY_ACTIVE_CONV_ID, null)
+
+  fun setAppInForeground(context: Context, inForeground: Boolean) {
+    prefs(context).edit().putBoolean(KEY_APP_FOREGROUND, inForeground).apply()
+  }
+
+  // Defaults to false so cold/killed process deliveries ALWAYS show notifications.
+  fun isAppInForeground(context: Context): Boolean =
+    prefs(context).getBoolean(KEY_APP_FOREGROUND, false)
 
   fun saveNotificationPrefs(
     context: Context,
@@ -287,7 +297,7 @@ object NodusNativePrefs {
    */
   fun postPushTokenAsync(context: Context, fcmToken: String) {
     val deviceId = getDeviceId(context) ?: return
-    val appVersion = prefs(context).getString(KEY_APP_VERSION, "1.3.0") ?: "1.3.0"
+    val appVersion = prefs(context).getString(KEY_APP_VERSION, "1.3.5") ?: "1.3.5"
     if (fcmToken.isBlank()) return
     val body = JSONObject().apply {
       put("deviceId", deviceId)

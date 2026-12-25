@@ -187,8 +187,12 @@ class NodusFcmService : FirebaseMessagingService() {
       return
     }
 
-    // 4. Suppress system notification if the user is actively viewing this exact conversation
-    if (NodusNativePrefs.getActiveConversationId(applicationContext) == conversationId) {
+    // 4. Suppress system notification ONLY when the app is actively in the foreground
+    // AND the user is viewing this exact conversation (never suppress in background/closed).
+    if (
+      NodusNativePrefs.isAppInForeground(applicationContext) &&
+      NodusNativePrefs.getActiveConversationId(applicationContext) == conversationId
+    ) {
       return
     }
 

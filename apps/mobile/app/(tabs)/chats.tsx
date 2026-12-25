@@ -177,7 +177,12 @@ export default function ChatsTabScreen() {
           )}
         </View>
 
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipRow}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.chipScroll}
+          contentContainerStyle={styles.chipRow}
+        >
           {(
             [
               { key: "all", label: `All (${counts.all})` },
@@ -418,7 +423,8 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   searchInput: { flex: 1, fontSize: 14 },
-  chipRow: { gap: 8, paddingRight: 8 },
+  chipScroll: { flexGrow: 0, flexShrink: 0 },
+  chipRow: { gap: 8, paddingRight: 8, alignItems: "center", paddingVertical: 2 },
   chip: { borderRadius: 999, borderWidth: 1, paddingHorizontal: 13, paddingVertical: 6 },
   chipText: { fontSize: 12, fontWeight: "700" },
   archiveRow: { flexDirection: "row", alignItems: "center", gap: 10 },
