@@ -279,6 +279,7 @@ class NodusFcmService : FirebaseMessagingService() {
       .setContentText(displayBody)
       .setCategory(NotificationCompat.CATEGORY_MESSAGE)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setOnlyAlertOnce(true)
       .setAutoCancel(true)
       .setGroup(groupKey)
       .setContentIntent(openPendingIntent)
@@ -301,26 +302,32 @@ class NodusFcmService : FirebaseMessagingService() {
       builder.setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
     }
 
-    val summaryNotif = NotificationCompat.Builder(applicationContext, channelId)
-      .setSmallIcon(applicationInfo.icon)
-      .setContentTitle(displayTitle)
-      .setContentText("New messages")
-      .setStyle(NotificationCompat.InboxStyle().addLine(displayBody).setSummaryText(displayTitle))
-      .setGroup(groupKey)
-      .setGroupSummary(true)
-      .setAutoCancel(true)
-      .setContentIntent(openPendingIntent)
-      .setDeleteIntent(dismissPendingIntent)
-      .setVisibility(
-        if (prefs.hideLockScreenContent) NotificationCompat.VISIBILITY_PRIVATE
-        else NotificationCompat.VISIBILITY_PUBLIC
-      )
-      .build()
-
-    NodusNativePrefs.trackConversationNotificationId(applicationContext, conversationId, notifId)
+    val trackedCount = NodusNativePrefs.trackConversationNotificationId(applicationContext, conversationId, notifId)
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     nm.notify(notifId, builder.build())
-    nm.notify(summaryId, summaryNotif)
+
+    // Only emit a silent group summary when 2+ notifications exist for this conversation
+    // so a single message NEVER produces two cards or a double buzz/chime!
+    if (trackedCount >= 2) {
+      val summaryNotif = NotificationCompat.Builder(applicationContext, channelId)
+        .setSmallIcon(applicationInfo.icon)
+        .setContentTitle(displayTitle)
+        .setContentText("$trackedCount new messages")
+        .setStyle(NotificationCompat.InboxStyle().addLine(displayBody).setSummaryText(displayTitle))
+        .setGroup(groupKey)
+        .setGroupSummary(true)
+        .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+        .setOnlyAlertOnce(true)
+        .setAutoCancel(true)
+        .setContentIntent(openPendingIntent)
+        .setDeleteIntent(dismissPendingIntent)
+        .setVisibility(
+          if (prefs.hideLockScreenContent) NotificationCompat.VISIBILITY_PRIVATE
+          else NotificationCompat.VISIBILITY_PUBLIC
+        )
+        .build()
+      nm.notify(summaryId, summaryNotif)
+    }
   }
 
   private fun handleAppUpdate(data: Map<String, String>) {
@@ -335,16 +342,20 @@ class NodusFcmService : FirebaseMessagingService() {
       openIntent,
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
+    // Deduplicate app_update notification by versionCode using a stable notification ID
+    val versionTag = data["tag"] ?: data["versionCode"]?.let { "app_update:$it" } ?: "nodus_app_update"
+    val notifId = versionTag.hashCode()
     val notif = NotificationCompat.Builder(applicationContext, CHANNEL_UPDATES)
       .setSmallIcon(applicationInfo.icon)
       .setContentTitle(title)
       .setContentText(body)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setOnlyAlertOnce(true)
       .setAutoCancel(true)
       .setContentIntent(pi)
       .build()
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    nm.notify("nodus_app_update".hashCode(), notif)
+    nm.notify(notifId, notif)
   }
 
   private fun ensureChannels(context: Context) {

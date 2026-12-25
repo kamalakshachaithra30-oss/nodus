@@ -144,18 +144,30 @@ Notifications.setNotificationHandler({
       };
     }
 
-    // Deduplicate remote FCM + local Socket.IO notifications sharing the same messageId
+    // Deduplicate remote FCM + Expo + local Socket.IO notifications sharing the same messageId
     if (data?.type === "message" && data.messageId) {
       const identifier = notification.request.identifier;
       // Local scheduled notifications use deterministic id "msg:<id>" and were already claimed
       if (!identifier.startsWith("msg:")) {
-        const isFirst = rememberNotifiedInMemory(data.messageId);
-        if (!isFirst) {
+        if (!rememberNotifiedInMemory(data.messageId)) {
           return {
             shouldShowAlert: false,
             shouldPlaySound: false,
             shouldSetBadge: false,
           };
+        }
+        const nativeMod = getNativeNotif();
+        if (nativeMod?.claimMessageNotifiedNative) {
+          const claimedNative = await nativeMod
+            .claimMessageNotifiedNative(data.messageId)
+            .catch(() => true);
+          if (!claimedNative) {
+            return {
+              shouldShowAlert: false,
+              shouldPlaySound: false,
+              shouldSetBadge: false,
+            };
+          }
         }
       }
     }
@@ -474,33 +486,36 @@ export async function registerForPushNotificationsAsync(
     }
   }
 
-  // 2. Also register Expo push token if an EAS projectId is configured
-  try {
-    const projectId =
-      (Constants.expoConfig?.extra as { eas?: { projectId?: string } } | undefined)?.eas
-        ?.projectId ??
-      (Constants.easConfig as { projectId?: string } | undefined)?.projectId;
+  // 2. Register Expo push token ONLY if native FCM token was not registered
+  // (prevents duplicate FCM + Expo pushes to the exact same Android device!)
+  if (!registeredToken) {
+    try {
+      const projectId =
+        (Constants.expoConfig?.extra as { eas?: { projectId?: string } } | undefined)?.eas
+          ?.projectId ??
+        (Constants.easConfig as { projectId?: string } | undefined)?.projectId;
 
-    if (projectId) {
-      const tokenResp = await Notifications.getExpoPushTokenAsync({ projectId });
-      const token = tokenResp.data;
-      if (token) {
-        await mobileApiRequest("/api/v1/devices/push-token", {
-          method: "POST",
-          token: accessToken,
-          deviceId,
-          body: {
+      if (projectId) {
+        const tokenResp = await Notifications.getExpoPushTokenAsync({ projectId });
+        const token = tokenResp.data;
+        if (token) {
+          await mobileApiRequest("/api/v1/devices/push-token", {
+            method: "POST",
+            token: accessToken,
             deviceId,
-            provider: "expo",
-            token,
-            appVersion: MOBILE_CONFIG.appVersion,
-          },
-        });
-        registeredToken = registeredToken ?? token;
+            body: {
+              deviceId,
+              provider: "expo",
+              token,
+              appVersion: MOBILE_CONFIG.appVersion,
+            },
+          });
+          registeredToken = token;
+        }
       }
+    } catch {
+      // Gracefully ignore when remote EAS projectId is not configured
     }
-  } catch {
-    // Gracefully ignore when remote EAS projectId is not configured
   }
 
   return registeredToken;

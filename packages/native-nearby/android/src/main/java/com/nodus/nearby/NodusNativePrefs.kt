@@ -132,7 +132,7 @@ object NodusNativePrefs {
   }
 
   @Synchronized
-  fun trackConversationNotificationId(context: Context, conversationId: String, notifId: Int) {
+  fun trackConversationNotificationId(context: Context, conversationId: String, notifId: Int): Int {
     val key = "$KEY_CONV_NOTIF_PREFIX$conversationId"
     val sp = prefs(context)
     val raw = sp.getString(key, "[]") ?: "[]"
@@ -140,9 +140,11 @@ object NodusNativePrefs {
     val ids = linkedSetOf<Int>()
     for (i in 0 until arr.length()) ids.add(arr.optInt(i))
     ids.add(notifId)
+    val kept = ids.toList().takeLast(50)
     val next = JSONArray()
-    ids.toList().takeLast(50).forEach { next.put(it) }
+    kept.forEach { next.put(it) }
     sp.edit().putString(key, next.toString()).apply()
+    return kept.size
   }
 
   @Synchronized
@@ -177,7 +179,9 @@ object NodusNativePrefs {
     while (list.size > MAX_NOTIFIED_IDS) list.removeAt(0)
     val next = JSONArray()
     list.forEach { next.put(it) }
-    sp.edit().putString(KEY_NOTIFIED_IDS, next.toString()).apply()
+    // Use commit() inside @Synchronized so back-to-back FCM / JS / retry deliveries
+    // see the claimed messageId immediately without an async apply() race window.
+    sp.edit().putString(KEY_NOTIFIED_IDS, next.toString()).commit()
     return true
   }
 

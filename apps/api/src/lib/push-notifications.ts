@@ -324,15 +324,33 @@ export function createPushNotifier(
   }
 
   async function dispatchRows(
-    rows: Array<{ id: string; provider: string; token: string }>,
+    rows: Array<{ id: string; deviceId?: string | null; provider: string; token: string }>,
     payload: PushPayload
   ): Promise<void> {
-    const fcmRows = rows
-      .filter((r) => r.provider === "fcm" && r.token.length > 10)
-      .map((r) => ({ id: String(r.id), token: String(r.token) }));
-    const expoRows = rows
-      .filter((r) => r.provider === "expo")
-      .map((r) => ({ id: String(r.id), token: String(r.token) }));
+    // Strictly ONE push per physical device: if a device has an active native FCM token
+    // (and FCM v1 credentials are configured), never also send via Expo Push to the same device.
+    const fcmDeviceIds = new Set<string>();
+    const seenTokens = new Set<string>();
+    const fcmRows: Array<{ id: string; token: string }> = [];
+    const expoRows: Array<{ id: string; token: string }> = [];
+
+    for (const r of rows) {
+      if (r.provider === "fcm" && r.token.length > 10 && sa) {
+        if (seenTokens.has(r.token)) continue;
+        seenTokens.add(r.token);
+        fcmRows.push({ id: String(r.id), token: String(r.token) });
+        if (r.deviceId) fcmDeviceIds.add(String(r.deviceId));
+      }
+    }
+
+    for (const r of rows) {
+      if (r.provider === "expo") {
+        if (r.deviceId && fcmDeviceIds.has(String(r.deviceId))) continue;
+        if (seenTokens.has(r.token)) continue;
+        seenTokens.add(r.token);
+        expoRows.push({ id: String(r.id), token: String(r.token) });
+      }
+    }
 
     await Promise.all([sendFcmTokens(fcmRows, payload), sendExpoTokens(expoRows, payload)]);
   }
@@ -379,7 +397,7 @@ export function createPushNotifier(
       try {
         const res = payload.conversationId
           ? await pool.query(
-              `SELECT pt.id, pt.provider, pt.token
+              `SELECT pt.id, pt.device_id, pt.provider, pt.token
                FROM public.push_tokens pt
                WHERE pt.user_id = ANY($1::uuid[])
                  AND pt.provider IN ('fcm', 'expo')
@@ -394,13 +412,14 @@ export function createPushNotifier(
               [uniqueIds, payload.conversationId]
             )
           : await pool.query(
-              `SELECT id, provider, token FROM public.push_tokens
+              `SELECT id, device_id, provider, token FROM public.push_tokens
                WHERE user_id = ANY($1::uuid[]) AND provider IN ('fcm', 'expo') AND enabled = true`,
               [uniqueIds]
             );
         await dispatchRows(
           res.rows.map((r) => ({
             id: String(r.id),
+            deviceId: r.device_id ? String(r.device_id) : null,
             provider: String(r.provider),
             token: String(r.token),
           })),
@@ -419,7 +438,7 @@ export function createPushNotifier(
         while (true) {
           const res: pg.QueryResult = lastId
             ? await pool.query(
-                `SELECT pt.id, pt.provider, pt.token
+                `SELECT pt.id, pt.device_id, pt.provider, pt.token
                  FROM public.push_tokens pt
                  JOIN public.devices d ON d.id = pt.device_id
                  WHERE pt.provider IN ('fcm', 'expo') AND pt.enabled = true
@@ -430,7 +449,7 @@ export function createPushNotifier(
                 [lastId, broadcastPageSize]
               )
             : await pool.query(
-                `SELECT pt.id, pt.provider, pt.token
+                `SELECT pt.id, pt.device_id, pt.provider, pt.token
                  FROM public.push_tokens pt
                  JOIN public.devices d ON d.id = pt.device_id
                  WHERE pt.provider IN ('fcm', 'expo') AND pt.enabled = true
@@ -444,6 +463,7 @@ export function createPushNotifier(
           await dispatchRows(
             res.rows.map((r) => ({
               id: String(r.id),
+              deviceId: r.device_id ? String(r.device_id) : null,
               provider: String(r.provider),
               token: String(r.token),
             })),

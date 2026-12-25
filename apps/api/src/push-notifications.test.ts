@@ -196,4 +196,62 @@ describe("createPushNotifier", () => {
     expect(peak).toBeLessThanOrEqual(2);
     expect(peak).toBe(2);
   });
+
+  it("sends ONLY ONE push per device_id when both FCM and Expo tokens exist", async () => {
+    const { generateKeyPairSync } = await import("node:crypto");
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const saJson = JSON.stringify({
+      project_id: "nodus-test",
+      client_email: "fcm@nodus-test.iam.gserviceaccount.com",
+      private_key: pem,
+    });
+
+    const query = vi.fn().mockResolvedValue({
+      rows: [
+        {
+          id: "00000000-0000-0000-0000-000000000021",
+          device_id: "dev-same-phone",
+          provider: "fcm",
+          token: "fcm-native-token-123456",
+        },
+        {
+          id: "00000000-0000-0000-0000-000000000022",
+          device_id: "dev-same-phone",
+          provider: "expo",
+          token: "ExponentPushToken[dup-same-phone]",
+        },
+      ],
+    });
+
+    const calledUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.includes("oauth2.googleapis.com")) {
+        return new Response(
+          JSON.stringify({ access_token: "test-oauth-token", expires_in: 3600 }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ name: "msg/1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const pool = { query } as unknown as pg.Pool;
+    const notifier = createPushNotifier(pool, createLogger("silent"), saJson);
+
+    await notifier.notifyUsers(["u-1"], {
+      title: "Alice",
+      body: "No duplicates",
+      channelId: "nodus_messages",
+      tag: "msg:m-99",
+      data: { type: "message", messageId: "m-99" },
+    });
+
+    expect(calledUrls.some((u) => u.includes("fcm.googleapis.com"))).toBe(true);
+    expect(calledUrls.some((u) => u.includes("exp.host"))).toBe(false);
+  });
 });
