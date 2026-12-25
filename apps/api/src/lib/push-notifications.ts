@@ -100,11 +100,24 @@ function parseServiceAccount(raw?: string): FirebaseServiceAccount | null {
   }
 }
 
+export interface PushNotifierOptions {
+  /** Max concurrent FCM HTTP v1 requests per batch (default: 25). */
+  fcmConcurrency?: number;
+  /** Number of push token rows fetched per keyset page during broadcasts (default: 500). */
+  broadcastPageSize?: number;
+}
+
+const DEFAULT_FCM_CONCURRENCY = 25;
+const DEFAULT_BROADCAST_PAGE_SIZE = 500;
+
 export function createPushNotifier(
   pool: pg.Pool | null,
   logger: Logger,
-  firebaseServiceAccountJson?: string
+  firebaseServiceAccountJson?: string,
+  options: PushNotifierOptions = {}
 ): PushNotifier {
+  const fcmConcurrency = Math.max(1, Math.min(200, Math.floor(options.fcmConcurrency ?? DEFAULT_FCM_CONCURRENCY)));
+  const broadcastPageSize = Math.max(1, Math.min(2000, Math.floor(options.broadcastPageSize ?? DEFAULT_BROADCAST_PAGE_SIZE)));
   const sa = parseServiceAccount(firebaseServiceAccountJson);
   let cachedGoogleToken: { token: string; expiresAtMs: number } | null = null;
 
@@ -151,97 +164,104 @@ export function createPushNotifier(
     if (!accessToken) return;
 
     const url = `https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`;
-    const deadIds: string[] = [];
+    const msgType = payload.data.type ?? "";
+    // Use high-priority DATA-ONLY FCM messages on Android for incoming calls,
+    // call cancellations/missed alerts, and messages so `NodusFcmService` ALWAYS wakes
+    // natively (even when JS is closed) to post grouped notifications, respect privacy
+    // settings, trigger ConnectionService/full-screen call UI, cancel ringing alerts,
+    // and send real zero-wake `/api/v1/messages/delivered` ACKs from Kotlin!
+    const useDataOnlyAndroid = DATA_ONLY_ANDROID_TYPES.has(msgType);
+    const dataPayload: Record<string, string> = {
+      ...payload.data,
+      title: payload.title,
+      body: payload.body.slice(0, 140),
+      channelId: payload.channelId,
+      ...(payload.tag ? { tag: payload.tag } : {}),
+    };
 
-    await Promise.all(
-      rows.map(async (r) => {
-        try {
-          const msgType = payload.data.type ?? "";
-          // Use high-priority DATA-ONLY FCM messages on Android for incoming calls,
-          // call cancellations/missed alerts, and messages so `NodusFcmService` ALWAYS wakes
-          // natively (even when JS is closed) to post grouped notifications, respect privacy
-          // settings, trigger ConnectionService/full-screen call UI, cancel ringing alerts,
-          // and send real zero-wake `/api/v1/messages/delivered` ACKs from Kotlin!
-          const useDataOnlyAndroid = DATA_ONLY_ANDROID_TYPES.has(msgType);
-          const dataPayload: Record<string, string> = {
-            ...payload.data,
-            title: payload.title,
-            body: payload.body.slice(0, 140),
-            channelId: payload.channelId,
-            ...(payload.tag ? { tag: payload.tag } : {}),
+    const buildMessageBody = (token: string) =>
+      useDataOnlyAndroid
+        ? {
+            token,
+            android: {
+              priority: "HIGH",
+              ttl: msgType === "call_invite" ? "45s" : "86400s",
+              ...(payload.tag ? { collapse_key: payload.tag.slice(0, 64) } : {}),
+            },
+            data: dataPayload,
+          }
+        : {
+            token,
+            notification: {
+              title: payload.title,
+              body: payload.body.slice(0, 140),
+            },
+            android: {
+              priority: "HIGH",
+              ...(payload.tag ? { collapse_key: payload.tag.slice(0, 64) } : {}),
+              notification: {
+                channel_id: payload.channelId,
+                sound: payload.sound === null ? undefined : "default",
+                ...(payload.tag ? { tag: payload.tag.slice(0, 64) } : {}),
+              },
+            },
+            ...(payload.tag || payload.threadId
+              ? {
+                  apns: {
+                    ...(payload.tag
+                      ? { headers: { "apns-collapse-id": payload.tag.slice(0, 64) } }
+                      : {}),
+                    ...(payload.threadId
+                      ? { payload: { aps: { "thread-id": payload.threadId } } }
+                      : {}),
+                  },
+                }
+              : {}),
+            data: dataPayload,
           };
 
-          const messageBody = useDataOnlyAndroid
-            ? {
-                token: r.token,
-                android: {
-                  priority: "HIGH",
-                  ttl: msgType === "call_invite" ? "45s" : "86400s",
-                  ...(payload.tag ? { collapse_key: payload.tag.slice(0, 64) } : {}),
-                },
-                data: dataPayload,
+    // Bounded-concurrency batches prevent socket exhaustion, HTTP 429 bursts, and RAM spikes
+    // on Render Free when broadcasting to thousands of devices.
+    for (let i = 0; i < rows.length; i += fcmConcurrency) {
+      const batch = rows.slice(i, i + fcmConcurrency);
+      const deadIds: string[] = [];
+
+      await Promise.all(
+        batch.map(async (r) => {
+          try {
+            const resp = await fetchWithRetry(url, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ message: buildMessageBody(r.token) }),
+            });
+            if (!resp.ok) {
+              const errBody = await resp.text().catch(() => "");
+              if (
+                resp.status === 404 ||
+                /UNREGISTERED|NOT_FOUND|registration token is not a valid FCM/i.test(errBody)
+              ) {
+                deadIds.push(r.id);
+              } else {
+                logger.warn({ status: resp.status }, "FCM v1 send returned non-OK status");
               }
-            : {
-                token: r.token,
-                notification: {
-                  title: payload.title,
-                  body: payload.body.slice(0, 140),
-                },
-                android: {
-                  priority: "HIGH",
-                  ...(payload.tag ? { collapse_key: payload.tag.slice(0, 64) } : {}),
-                  notification: {
-                    channel_id: payload.channelId,
-                    sound: payload.sound === null ? undefined : "default",
-                    ...(payload.tag ? { tag: payload.tag.slice(0, 64) } : {}),
-                  },
-                },
-                ...(payload.tag || payload.threadId
-                  ? {
-                      apns: {
-                        ...(payload.tag
-                          ? { headers: { "apns-collapse-id": payload.tag.slice(0, 64) } }
-                          : {}),
-                        ...(payload.threadId
-                          ? { payload: { aps: { "thread-id": payload.threadId } } }
-                          : {}),
-                      },
-                    }
-                  : {}),
-                data: dataPayload,
-              };
-
-          const resp = await fetchWithRetry(url, {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ message: messageBody }),
-          });
-          if (!resp.ok) {
-            const errBody = await resp.text().catch(() => "");
-            if (
-              resp.status === 404 ||
-              /UNREGISTERED|NOT_FOUND|registration token is not a valid FCM/i.test(errBody)
-            ) {
-              deadIds.push(r.id);
-            } else {
-              logger.warn({ status: resp.status }, "FCM v1 send returned non-OK status");
             }
+          } catch (err) {
+            logger.warn({ err }, "FCM v1 request error");
           }
-        } catch (err) {
-          logger.warn({ err }, "FCM v1 request error");
-        }
-      })
-    );
+        })
+      );
 
-    if (deadIds.length > 0 && pool) {
-      await pool
-        .query("UPDATE public.push_tokens SET enabled = false WHERE id = ANY($1::uuid[])", [
-          deadIds,
-        ])
-        .catch(() => {});
+      // Incrementally deactivate invalid/unregistered tokens after each batch
+      if (deadIds.length > 0 && pool) {
+        await pool
+          .query("UPDATE public.push_tokens SET enabled = false WHERE id = ANY($1::uuid[])", [
+            deadIds,
+          ])
+          .catch(() => {});
+      }
     }
   }
 
@@ -393,22 +413,46 @@ export function createPushNotifier(
 
     async notifyAllAndroidUsers(payload: PushPayload): Promise<void> {
       if (!pool) return;
+      // Keyset cursor pagination keeps RAM usage flat regardless of total Android device count.
+      let lastId: string | null = null;
       try {
-        const res = await pool.query(
-          `SELECT pt.id, pt.provider, pt.token
-           FROM public.push_tokens pt
-           JOIN public.devices d ON d.id = pt.device_id
-           WHERE pt.provider IN ('fcm', 'expo') AND pt.enabled = true
-             AND d.platform = 'android' AND d.revoked_at IS NULL`
-        );
-        await dispatchRows(
-          res.rows.map((r) => ({
-            id: String(r.id),
-            provider: String(r.provider),
-            token: String(r.token),
-          })),
-          payload
-        );
+        while (true) {
+          const res: pg.QueryResult = lastId
+            ? await pool.query(
+                `SELECT pt.id, pt.provider, pt.token
+                 FROM public.push_tokens pt
+                 JOIN public.devices d ON d.id = pt.device_id
+                 WHERE pt.provider IN ('fcm', 'expo') AND pt.enabled = true
+                   AND d.platform = 'android' AND d.revoked_at IS NULL
+                   AND pt.id > $1::uuid
+                 ORDER BY pt.id ASC
+                 LIMIT $2`,
+                [lastId, broadcastPageSize]
+              )
+            : await pool.query(
+                `SELECT pt.id, pt.provider, pt.token
+                 FROM public.push_tokens pt
+                 JOIN public.devices d ON d.id = pt.device_id
+                 WHERE pt.provider IN ('fcm', 'expo') AND pt.enabled = true
+                   AND d.platform = 'android' AND d.revoked_at IS NULL
+                 ORDER BY pt.id ASC
+                 LIMIT $1`,
+                [broadcastPageSize]
+              );
+          if (res.rows.length === 0) break;
+
+          await dispatchRows(
+            res.rows.map((r) => ({
+              id: String(r.id),
+              provider: String(r.provider),
+              token: String(r.token),
+            })),
+            payload
+          );
+
+          lastId = String(res.rows[res.rows.length - 1]!.id);
+          if (res.rows.length < broadcastPageSize) break;
+        }
       } catch (err) {
         logger.warn({ err }, "Failed to broadcast Android update push notification");
       }

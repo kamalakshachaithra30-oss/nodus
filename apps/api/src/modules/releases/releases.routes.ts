@@ -400,6 +400,7 @@ export function createAdminAppReleasesRouter(deps: {
               ? `Mandatory update (${sizeMb} MB). Tap to update now.`
               : `New update ready to download (${sizeMb} MB). Tap to update.`,
             channelId: "nodus_updates",
+            tag: `app_update:${published.versionCode}`,
             data: {
               type: "app_update",
               releaseId: published.id,
