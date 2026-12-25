@@ -37,7 +37,7 @@ export default function HomeScreen() {
       <ScrollView contentContainerStyle={styles.content}>
         <View style={styles.header}>
           <View>
-            <Text style={[styles.greeting, { color: tokens.textMuted }]}>Nodus v1.1.0</Text>
+            <Text style={[styles.greeting, { color: tokens.textMuted }]}>Nodus v1.2.0</Text>
             <Text style={[styles.name, { color: tokens.textPrimary }]}>
               {profile?.displayName ?? "Welcome"}
             </Text>

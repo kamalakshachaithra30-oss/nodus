@@ -123,7 +123,7 @@ export async function sendTestLocalNotification(): Promise<boolean> {
     if (!granted) return false;
     await Notifications.scheduleNotificationAsync({
       content: {
-        title: "Nodus v1.1.0",
+        title: "Nodus v1.2.0",
         body: "Notifications are enabled and working on this device!",
         sound: "default",
         data: { type: "test" },
@@ -165,7 +165,7 @@ export async function registerForPushNotificationsAsync(
             deviceId,
             provider: "fcm",
             token: fcmToken,
-            appVersion: "1.1.0",
+            appVersion: "1.2.0",
           },
         });
         registeredToken = fcmToken;
@@ -194,7 +194,7 @@ export async function registerForPushNotificationsAsync(
             deviceId,
             provider: "expo",
             token,
-            appVersion: "1.1.0",
+            appVersion: "1.2.0",
           },
         });
         registeredToken = registeredToken ?? token;
