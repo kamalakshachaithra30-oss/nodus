@@ -357,3 +357,4 @@ export * from "./groups.js";
 export * from "./mobile.js";
 export * from "./messaging.js";
 export * from "./nearby.js";
+export * from "./app-releases.js";

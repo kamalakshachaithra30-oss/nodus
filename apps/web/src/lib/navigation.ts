@@ -17,7 +17,8 @@ export interface NavItem {
     | "ShieldCheck"
     | "CheckSquare"
     | "Calendar"
-    | "Compass";
+    | "Compass"
+    | "UploadCloud";
   group: "core" | "account" | "upcoming";
   phaseBadge?: string;
   description: string;
@@ -122,6 +123,14 @@ export const ACCOUNT_NAV_ITEMS: NavItem[] = [
     icon: "Settings",
     group: "account",
     description: "Theme, accents, privacy, sessions, and relay",
+  },
+  {
+    id: "releases",
+    label: "Release Manager",
+    href: "/admin/releases",
+    icon: "UploadCloud",
+    group: "account",
+    description: "Developer APK publishing & Supabase cloud updates",
   },
 ];
 

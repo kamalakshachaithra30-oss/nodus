@@ -19,6 +19,7 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  UploadCloud,
   User,
   Users,
   UsersRound,
@@ -54,6 +55,7 @@ const ICON_MAP = {
   Settings,
   ShieldCheck,
   Sparkles,
+  UploadCloud,
 };
 
 function NavIcon({ name, className }: { name: NavItem["icon"]; className?: string }) {

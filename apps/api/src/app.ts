@@ -27,6 +27,11 @@ import { createMessagesRouter } from "./modules/messages/messages.routes.js";
 import { createNearbyRouter } from "./modules/nearby/nearby.routes.js";
 import { createNotificationsRouter } from "./modules/notifications/notifications.routes.js";
 import { createProfilesRouter } from "./modules/profiles/profiles.routes.js";
+import {
+  createAdminAppReleasesRouter,
+  createPublicAppUpdatesRouter,
+} from "./modules/releases/releases.routes.js";
+import type { ReleaseStorageAdapter } from "./modules/releases/supabase-storage.js";
 import { createBlocksRouter, createReportsRouter } from "./modules/safety/safety.routes.js";
 import { createSecurityRouter } from "./modules/security/security.routes.js";
 import { createSettingsRouter } from "./modules/settings/settings.routes.js";
@@ -37,6 +42,7 @@ import type { GroupsStore } from "./repositories/groups-store.js";
 import type { MessagingStore } from "./repositories/messaging-store.js";
 import type { MeshStore } from "./repositories/mesh-store.js";
 import type { NearbyStore } from "./repositories/nearby-store.js";
+import type { ReleasesStore } from "./repositories/releases-store.js";
 import type { NodusStore } from "./repositories/store.js";
 import type { SecurityStore } from "./repositories/security-store.js";
 
@@ -52,13 +58,15 @@ export interface AppDependencies {
   aiStore?: AiStore;
   aiOrchestrator?: AiOrchestrator;
   securityStore?: SecurityStore;
+  releasesStore?: ReleasesStore;
+  releaseStorage?: ReleaseStorageAdapter;
   redis: Redis | null;
   tokenVerifier?: TokenVerifier;
   getRealtime?: () => RealtimeHub | null;
 }
 
 export function createApp(deps: AppDependencies) {
-  const { env, logger, store, messagingStore, nearbyStore, meshStore, groupsStore, callsStore, aiStore, aiOrchestrator, securityStore, redis } = deps;
+  const { env, logger, store, messagingStore, nearbyStore, meshStore, groupsStore, callsStore, aiStore, aiOrchestrator, securityStore, releasesStore, releaseStorage, redis } = deps;
   const getRealtime = deps.getRealtime ?? (() => null);
   const app = express();
   const allowedOrigins = getAllowedOrigins(env.WEB_ORIGIN);
@@ -151,6 +159,27 @@ export function createApp(deps: AppDependencies) {
 
   if (securityStore) {
     app.use("/api/v1/security", createSecurityRouter(securityStore, authenticate));
+  }
+
+  if (releasesStore && releaseStorage) {
+    app.use(
+      "/api/v1/admin/app-releases",
+      createAdminAppReleasesRouter({
+        env,
+        store,
+        releasesStore,
+        storage: releaseStorage,
+        authenticate,
+      })
+    );
+    app.use(
+      "/api/v1/app-updates",
+      createPublicAppUpdatesRouter({
+        releasesStore,
+        storage: releaseStorage,
+        redis,
+      })
+    );
   }
 
   app.use(notFoundHandler);

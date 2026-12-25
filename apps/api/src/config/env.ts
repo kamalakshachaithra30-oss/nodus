@@ -22,6 +22,17 @@ const EnvSchema = z.object({
   REDIS_URL: z.string().optional(),
   // Storage
   STORAGE_AVATAR_BUCKET: z.string().default("avatars"),
+  STORAGE_APP_RELEASES_BUCKET: z.string().default("nodus-app-releases"),
+  // App Release Manager (Developer / Super Admin APK publishing)
+  RELEASE_ADMIN_EMAILS: z.string().optional(),
+  ANDROID_PACKAGE_ID: z.string().default("app.nodus.mobile"),
+  ANDROID_EXPECTED_CERT_SHA256: z.string().optional(),
+  ANDROID_MAX_APK_SIZE_BYTES: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(500 * 1024 * 1024)
+    .default(250 * 1024 * 1024),
   // Phase 4: Configurable STUN/TURN (short-lived HMAC-SHA1 coturn REST creds)
   STUN_URLS: z.string().optional(),
   TURN_URLS: z.string().optional(),

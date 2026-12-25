@@ -4,6 +4,7 @@ import * as Notifications from "expo-notifications";
 import { Stack, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider } from "react-native-safe-area-context";
+import { AppUpdateBanner } from "@/components/AppUpdateBanner";
 import { AuthProvider } from "@/context/AuthContext";
 import { CallProvider } from "@/context/CallContext";
 import { ChatProvider } from "@/context/ChatContext";
@@ -44,6 +45,7 @@ function RootNavigator() {
         <Stack.Screen name="profile" options={{ presentation: "card" }} />
         <Stack.Screen name="notifications" options={{ presentation: "card" }} />
       </Stack>
+      <AppUpdateBanner />
     </>
   );
 }

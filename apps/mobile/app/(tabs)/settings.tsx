@@ -5,6 +5,7 @@ import {
   AlertCircle,
   Bell,
   Database,
+  Download,
   LogOut,
   Moon,
   Phone,
@@ -14,12 +15,17 @@ import {
   Trash2,
   User,
 } from "lucide-react-native";
-import type { AccentColor } from "@nodus/shared-types";
+import type { AccentColor, AndroidUpdateCheckResponse } from "@nodus/shared-types";
 import { GlassCard } from "@/components/GlassCard";
 import { GradientScreen } from "@/components/GradientScreen";
 import { useAuth } from "@/context/AuthContext";
 import { useChat } from "@/context/ChatContext";
 import { useTheme } from "@/context/ThemeContext";
+import {
+  checkForAndroidUpdate,
+  downloadVerifyAndInstallApk,
+  getInstalledAndroidVersion,
+} from "@/lib/app-updater";
 import type { MobileStorageStats } from "@/lib/db/sqlite";
 import { ACCENT_PALETTES } from "@/lib/theme";
 
@@ -27,7 +33,7 @@ const ACCENTS: AccentColor[] = ["cobalt", "violet", "cyan", "emerald", "amber", 
 
 export default function SettingsTabScreen() {
   const router = useRouter();
-  const { profile, signOut } = useAuth();
+  const { profile, deviceId, signOut } = useAuth();
   const {
     pendingOutboxCount,
     failedOutboxCount,
@@ -39,6 +45,61 @@ export default function SettingsTabScreen() {
   } = useChat();
   const { mode, setMode, accentColor, setAccentColor, tokens } = useTheme();
   const [stats, setStats] = useState<MobileStorageStats | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updatingApp, setUpdatingApp] = useState(false);
+  const [updateStage, setUpdateStage] = useState<string | null>(null);
+  const [updatePct, setUpdatePct] = useState(0);
+  const [updateInfo, setUpdateInfo] = useState<AndroidUpdateCheckResponse | null>(null);
+  const installedVer = getInstalledAndroidVersion();
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await checkForAndroidUpdate("production");
+      setUpdateInfo(res);
+      if (!res) {
+        Alert.alert("Updates", "In-app APK updates are supported on Android.");
+      } else if (!res.updateAvailable) {
+        Alert.alert(
+          "Up to date",
+          res.latest
+            ? `You are on v${installedVer.versionName} (build ${installedVer.versionCode}). Latest production is v${res.latest.versionName} (build ${res.latest.versionCode}).`
+            : `You are on v${installedVer.versionName} (build ${installedVer.versionCode}). No production update published yet.`
+        );
+      }
+    } catch (err) {
+      Alert.alert("Update check failed", err instanceof Error ? err.message : "Could not reach server.");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo?.latest) return;
+    setUpdatingApp(true);
+    setUpdatePct(0);
+    try {
+      await downloadVerifyAndInstallApk(updateInfo.latest.id, deviceId, {
+        onStage: (s) =>
+          setUpdateStage(
+            s === "authorizing"
+              ? "Authorizing..."
+              : s === "downloading"
+                ? "Downloading APK..."
+                : s === "verifying"
+                  ? "Verifying SHA-256..."
+                  : "Opening installer..."
+          ),
+        onProgress: (f) => setUpdatePct(Math.round(f * 100)),
+      });
+      setUpdateStage(null);
+    } catch (err) {
+      setUpdateStage(null);
+      Alert.alert("Update failed", err instanceof Error ? err.message : "Could not install update.");
+    } finally {
+      setUpdatingApp(false);
+    }
+  };
 
   const loadStats = useCallback(async () => {
     setStats(await getStorageStats());
@@ -181,6 +242,45 @@ export default function SettingsTabScreen() {
               </Text>
             </View>
           </Pressable>
+        </GlassCard>
+
+        <GlassCard>
+          <Text style={[styles.section, { color: tokens.textPrimary }]}>App Updates</Text>
+          <Text style={[styles.sub, { color: tokens.textMuted, marginBottom: 10 }]}>
+            Installed: v{installedVer.versionName} (versionCode {installedVer.versionCode})
+          </Text>
+          <Pressable
+            disabled={checkingUpdate || updatingApp}
+            onPress={() => void handleCheckUpdate()}
+            style={styles.row}
+          >
+            <RefreshCw size={18} color={tokens.accent.main} />
+            <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>
+              {checkingUpdate ? "Checking for updates..." : "Check for Updates"}
+            </Text>
+          </Pressable>
+          {updateInfo?.updateAvailable && updateInfo.latest && (
+            <View style={{ marginTop: 12, gap: 6 }}>
+              <Text style={[styles.rowTitle, { color: tokens.accent.main }]}>
+                New: v{updateInfo.latest.versionName} ({(updateInfo.latest.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB)
+              </Text>
+              {updateInfo.latest.releaseNotes ? (
+                <Text style={[styles.sub, { color: tokens.textSecondary }]}>
+                  {updateInfo.latest.releaseNotes}
+                </Text>
+              ) : null}
+              <Pressable
+                disabled={updatingApp}
+                onPress={() => void handleInstallUpdate()}
+                style={[styles.modeBtn, { backgroundColor: tokens.accent.main, justifyContent: "center", marginTop: 4 }]}
+              >
+                <Download size={15} color="#fff" />
+                <Text style={{ color: "#fff", fontWeight: "700", fontSize: 13 }}>
+                  {updatingApp ? `${updateStage ?? "Updating"} (${updatePct}%)` : "Download & Install"}
+                </Text>
+              </Pressable>
+            </View>
+          )}
         </GlassCard>
 
         <GlassCard>

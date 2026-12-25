@@ -5,6 +5,7 @@ import { loadEnv } from "./config/env.js";
 import { createLogger } from "./config/logger.js";
 import { createSupabaseTokenVerifier } from "./middleware/auth.js";
 import { AiOrchestrator } from "./modules/ai/ai-providers.js";
+import { SupabaseReleaseStorage } from "./modules/releases/supabase-storage.js";
 import { attachSocketServer, type RealtimeHub } from "./realtime/socket-server.js";
 import { PostgresAiStore } from "./repositories/pg-ai-store.js";
 import { PostgresCallsStore } from "./repositories/pg-calls-store.js";
@@ -12,6 +13,7 @@ import { PostgresGroupsStore } from "./repositories/pg-groups-store.js";
 import { PostgresMeshStore } from "./repositories/pg-mesh-store.js";
 import { PostgresMessagingStore } from "./repositories/pg-messaging-store.js";
 import { PostgresNearbyStore } from "./repositories/pg-nearby-store.js";
+import { PostgresReleasesStore } from "./repositories/pg-releases-store.js";
 import { PostgresSecurityStore } from "./repositories/pg-security-store.js";
 import { PostgresStore } from "./repositories/pg-store.js";
 
@@ -39,6 +41,8 @@ async function main() {
   const aiStore = new PostgresAiStore(pool);
   const aiOrchestrator = new AiOrchestrator(env);
   const securityStore = new PostgresSecurityStore(pool);
+  const releasesStore = new PostgresReleasesStore(pool);
+  const releaseStorage = new SupabaseReleaseStorage(env);
   const tokenVerifier = createSupabaseTokenVerifier(env);
 
   let realtime: RealtimeHub | null = null;
@@ -54,6 +58,8 @@ async function main() {
     aiStore,
     aiOrchestrator,
     securityStore,
+    releasesStore,
+    releaseStorage,
     redis,
     tokenVerifier,
     getRealtime: () => realtime,

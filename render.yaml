@@ -34,6 +34,21 @@ services:
         sync: false
       - key: SUPABASE_JWT_SECRET
         sync: false
+      # Backend-only service role key (required for private Supabase Storage APK uploads/downloads)
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: STORAGE_APP_RELEASES_BUCKET
+        value: nodus-app-releases
+      # Comma-separated developer emails authorized to access App Release Manager (in addition to profiles.role='admin')
+      - key: RELEASE_ADMIN_EMAILS
+        sync: false
+      - key: ANDROID_PACKAGE_ID
+        value: app.nodus.mobile
+      # Set after confirming your permanent release keystore SHA-256 certificate fingerprint
+      - key: ANDROID_EXPECTED_CERT_SHA256
+        sync: false
+      - key: ANDROID_MAX_APK_SIZE_BYTES
+        value: "262144000"
       # Optional Upstash Redis TLS URI (rediss://...) for DB read caching, rate limits & presence
       - key: REDIS_URL
         sync: false
