@@ -12,6 +12,7 @@ import {
   View,
 } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Haptics from "expo-haptics";
 import {
   Bookmark,
@@ -75,6 +76,7 @@ function formatLastSeen(iso?: string | null): string | null {
 export default function ChatDetailScreen() {
   const { id, title } = useLocalSearchParams<{ id: string; title?: string }>();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { user } = useAuth();
   const {
     conversations,
@@ -111,7 +113,6 @@ export default function ChatDetailScreen() {
   const [messages, setMessages] = useState<MessageRecord[]>(() =>
     id ? getCachedMessagesSync(id).sort(compareMessagesChronologically) : []
   );
-  const initialScrolledRef = useRef(false);
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -204,12 +205,20 @@ export default function ChatDetailScreen() {
     [messages, unreadSnapshot]
   );
 
-  // In-chat search match indices within `timelineRows`
+  // Inverted order (newest at index 0) matches web's `flex-col-reverse` natively:
+  // offset 0 IS the bottom directly above the composer — never hidden under the input bar,
+  // no scrollToEnd() race, and zero auto-scroll jump when reading older messages.
+  const invertedTimelineRows = useMemo(
+    () => [...timelineRows].reverse(),
+    [timelineRows]
+  );
+
+  // In-chat search match indices within `invertedTimelineRows`
   const searchMatchIndices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!searchOpen || !q) return [] as Array<{ rowIndex: number; messageId: string }>;
     const hits: Array<{ rowIndex: number; messageId: string }> = [];
-    timelineRows.forEach((row, rowIndex) => {
+    invertedTimelineRows.forEach((row, rowIndex) => {
       if (row.kind === "message" && !row.message.deletedForAllAt) {
         if ((row.message.body ?? "").toLowerCase().includes(q)) {
           hits.push({ rowIndex, messageId: row.message.id });
@@ -217,25 +226,25 @@ export default function ChatDetailScreen() {
       }
     });
     return hits;
-  }, [searchOpen, searchQuery, timelineRows]);
+  }, [searchOpen, searchQuery, invertedTimelineRows]);
 
   const activeSearchMessageId = searchMatchIndices[activeMatchIdx]?.messageId ?? null;
 
   const scrollToRowIndex = useCallback(
     (index: number) => {
-      if (index < 0 || index >= timelineRows.length) return;
+      if (index < 0 || index >= invertedTimelineRows.length) return;
       try {
         listRef.current?.scrollToIndex({ index, animated: true, viewPosition: 0.4 });
       } catch {
         // Fallback when list item isn't measured yet
       }
     },
-    [timelineRows.length]
+    [invertedTimelineRows.length]
   );
 
   const jumpToMessageId = useCallback(
     (targetId: string) => {
-      const idx = timelineRows.findIndex(
+      const idx = invertedTimelineRows.findIndex(
         (r) => r.kind === "message" && (r.message.id === targetId || r.message.clientMsgId === targetId)
       );
       if (idx === -1) {
@@ -245,15 +254,14 @@ export default function ChatDetailScreen() {
       scrollToRowIndex(idx);
       flashHighlight(targetId);
     },
-    [timelineRows, scrollToRowIndex, flashHighlight, showToast]
+    [invertedTimelineRows, scrollToRowIndex, flashHighlight, showToast]
   );
 
-  // Reset active match when query changes
+  // Reset active match to the newest match (index 0 in inverted order) when query changes
   useEffect(() => {
     if (searchMatchIndices.length > 0) {
-      const lastIdx = searchMatchIndices.length - 1;
-      setActiveMatchIdx(lastIdx);
-      scrollToRowIndex(searchMatchIndices[lastIdx]!.rowIndex);
+      setActiveMatchIdx(0);
+      scrollToRowIndex(searchMatchIndices[0]!.rowIndex);
     } else {
       setActiveMatchIdx(0);
     }
@@ -320,10 +328,6 @@ export default function ChatDetailScreen() {
     const fresh = await syncConversationMessages(id);
     setMessages(fresh.sort(compareMessagesChronologically));
   }, [id, getLocalConversationMessages, syncConversationMessages, activeConv?.unreadCount, user?.id]);
-
-  useEffect(() => {
-    initialScrolledRef.current = false;
-  }, [id]);
 
   useEffect(() => {
     if (!id) return;
@@ -704,7 +708,7 @@ export default function ChatDetailScreen() {
     <GradientScreen>
       <KeyboardAvoidingView
         style={styles.flex}
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
       >
         {/* Header or Multi-Select Toolbar */}
         {selectionMode ? (
@@ -823,10 +827,10 @@ export default function ChatDetailScreen() {
                     ? `${activeMatchIdx + 1}/${searchMatchIndices.length}`
                     : "0/0"}
                 </Text>
-                <Pressable onPress={() => stepSearchMatch(-1)} hitSlop={6} style={styles.iconBtn}>
+                <Pressable onPress={() => stepSearchMatch(1)} hitSlop={6} style={styles.iconBtn}>
                   <ChevronUp size={16} color={tokens.textPrimary} />
                 </Pressable>
-                <Pressable onPress={() => stepSearchMatch(1)} hitSlop={6} style={styles.iconBtn}>
+                <Pressable onPress={() => stepSearchMatch(-1)} hitSlop={6} style={styles.iconBtn}>
                   <ChevronDown size={16} color={tokens.textPrimary} />
                 </Pressable>
                 <Pressable onPress={() => void handleServerSearch()} hitSlop={6}>
@@ -892,38 +896,34 @@ export default function ChatDetailScreen() {
           </Pressable>
         )}
 
-        {/* Virtualized Timeline */}
-        <View style={styles.flex}>
+        {/* Virtualized Timeline (inverted so newest & typing bubble sit natively above composer) */}
+        <View style={styles.listViewport}>
           <FlatList
             ref={listRef}
-            data={timelineRows}
+            data={invertedTimelineRows}
+            inverted
             keyExtractor={(item) => item.key}
             renderItem={renderTimelineItem}
-            contentContainerStyle={[styles.list, styles.listGrow]}
+            contentContainerStyle={styles.list}
+            style={styles.flex}
             initialNumToRender={20}
             maxToRenderPerBatch={15}
             windowSize={11}
-            removeClippedSubviews={Platform.OS === "android"}
+            keyboardShouldPersistTaps="handled"
             maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-            onContentSizeChange={() => {
-              if (!initialScrolledRef.current && timelineRows.length > 0 && !searchOpen) {
-                initialScrolledRef.current = true;
-                listRef.current?.scrollToEnd({ animated: false });
-              }
-            }}
             onScrollToIndexFailed={({ index }) => {
               listRef.current?.scrollToOffset({ offset: Math.max(0, index * 64), animated: true });
             }}
             onScroll={(e) => {
-              const { layoutMeasurement, contentOffset, contentSize } = e.nativeEvent;
-              const nearBottom =
-                layoutMeasurement.height + contentOffset.y >= contentSize.height - 96;
+              const offsetY = e.nativeEvent.contentOffset.y;
+              const nearBottom = offsetY <= 96;
               isNearBottomRef.current = nearBottom;
-              setShowScrollDown(!nearBottom && timelineRows.length > 10);
+              setShowScrollDown(!nearBottom && invertedTimelineRows.length > 10);
               if (nearBottom) setNewWhileAway(0);
             }}
             scrollEventThrottle={100}
-            ListHeaderComponent={
+            ListHeaderComponent={isTyping && !searchOpen ? <TypingDotsBubble /> : null}
+            ListFooterComponent={
               !searchOpen && hasOlder && messages.length >= 50 ? (
                 <Pressable
                   onPress={() => void handleLoadOlder()}
@@ -939,7 +939,6 @@ export default function ChatDetailScreen() {
                 </Pressable>
               ) : null
             }
-            ListFooterComponent={isTyping && !searchOpen ? <TypingDotsBubble /> : null}
           />
 
           {toastMsg && (
@@ -952,7 +951,7 @@ export default function ChatDetailScreen() {
             <Pressable
               onPress={() => {
                 setNewWhileAway(0);
-                listRef.current?.scrollToEnd({ animated: true });
+                listRef.current?.scrollToOffset({ offset: 0, animated: true });
               }}
               style={[
                 styles.scrollFab,
@@ -1027,7 +1026,11 @@ export default function ChatDetailScreen() {
         <View
           style={[
             styles.composer,
-            { borderTopColor: tokens.glassBorder, backgroundColor: tokens.glassStrong },
+            {
+              borderTopColor: tokens.glassBorder,
+              backgroundColor: tokens.glassStrong,
+              paddingBottom: Math.max(8, insets.bottom),
+            },
           ]}
         >
           <Pressable
@@ -1498,6 +1501,7 @@ export default function ChatDetailScreen() {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
+  listViewport: { flex: 1, overflow: "hidden" },
   header: {
     flexDirection: "row",
     alignItems: "center",
@@ -1544,7 +1548,6 @@ const styles = StyleSheet.create({
   },
   syncBannerText: { color: "#fde68a", fontSize: 11, fontWeight: "600" },
   list: { paddingVertical: 12, gap: 1 },
-  listGrow: { flexGrow: 1, justifyContent: "flex-end" },
   datePillWrap: { alignItems: "center", marginVertical: 10 },
   datePill: { borderRadius: 999, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 4 },
   datePillText: { fontSize: 11, fontWeight: "700" },

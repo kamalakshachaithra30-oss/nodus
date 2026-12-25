@@ -73,7 +73,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 12,
-    marginTop: 2,
+    marginHorizontal: 10,
+    marginTop: 4,
+    marginBottom: 4,
   },
   dot: {
     width: 7,
