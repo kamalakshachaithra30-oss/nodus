@@ -160,22 +160,33 @@ export function createMessagesRouter(
           });
           const pushRecipients = item.memberUserIds.filter((uid) => uid !== req.auth!.userId);
           if (pushNotifier && pushRecipients.length > 0) {
-            void pushNotifier.getSenderDisplayName(req.auth!.userId).then((senderName) =>
-              pushNotifier.notifyUsers(pushRecipients, {
-                title: senderName,
-                body: item.message.body?.trim() || "New message",
-                channelId: "nodus_messages",
+            const convId = item.message.conversationId;
+            void Promise.all([
+              pushNotifier.getSenderDisplayName(req.auth!.userId),
+              pushNotifier.getConversationPushMeta(convId),
+            ]).then(([senderName, meta]) => {
+              const title = meta.isGroup ? (meta.title || "Group message") : senderName;
+              const rawBody = item.message.body?.trim() || "New message";
+              const body = meta.isGroup ? `${senderName}: ${rawBody}` : rawBody;
+              return pushNotifier.notifyUsers(pushRecipients, {
+                title,
+                body,
+                channelId: meta.isGroup ? "nodus_groups" : "nodus_messages",
+                conversationId: convId,
+                isGroup: meta.isGroup,
                 tag: `msg:${item.message.id}`,
-                threadId: item.message.conversationId,
+                threadId: convId,
                 data: {
                   type: "message",
                   messageId: item.message.id,
                   clientMsgId: item.message.clientMsgId,
-                  conversationId: item.message.conversationId,
-                  title: senderName,
+                  conversationId: convId,
+                  isGroup: meta.isGroup ? "1" : "0",
+                  senderName,
+                  title,
                 },
-              })
-            );
+              });
+            });
           }
         }
         sendSuccess(res, {

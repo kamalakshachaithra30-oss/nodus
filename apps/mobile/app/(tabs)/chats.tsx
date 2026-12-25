@@ -1,131 +1,237 @@
-import React, { useMemo, useState } from "react";
-import { FlatList, Modal, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
-import { useRouter } from "expo-router";
-import { Archive, Bell, BellOff, Pin, RefreshCw, Search, WifiOff } from "lucide-react-native";
+import React, { useCallback, useMemo, useState } from "react";
+import {
+  FlatList,
+  Modal,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { useFocusEffect, useRouter } from "expo-router";
+import {
+  Archive,
+  Bell,
+  BellOff,
+  CheckCheck,
+  Mail,
+  MessageSquare,
+  Pin,
+  RefreshCw,
+  Search,
+  Star,
+  WifiOff,
+  X,
+} from "lucide-react-native";
 import type { ConversationSummary } from "@nodus/shared-types";
-import { DeliveryTicks } from "@/components/DeliveryTicks";
+import { ConversationRow } from "@/components/ConversationRow";
 import { GlassCard } from "@/components/GlassCard";
 import { GradientScreen } from "@/components/GradientScreen";
 import { useAuth } from "@/context/AuthContext";
 import { useChat } from "@/context/ChatContext";
 import { useTheme } from "@/context/ThemeContext";
-
-function formatShortTimestamp(iso?: string | null): string {
-  if (!iso) return "";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  const now = new Date();
-  const diffMs = now.getTime() - date.getTime();
-  if (diffMs < 60_000) return "now";
-  if (date.toDateString() === now.toDateString()) {
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  }
-  const yesterday = new Date(now);
-  yesterday.setDate(now.getDate() - 1);
-  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
-  return date.toLocaleDateString([], { month: "short", day: "numeric" });
-}
+import { filterConversations, type InboxFilter } from "@/lib/inbox-helpers";
 
 export default function ChatsTabScreen() {
   const router = useRouter();
   const { user } = useAuth();
   const {
     conversations,
+    draftsByConversation,
+    favoriteConversationIds,
     typingByConversation,
     syncing,
     socketConnected,
     pendingOutboxCount,
     failedOutboxCount,
     refreshInbox,
+    refreshDrafts,
     syncNow,
     updateConversationPrefs,
+    markConversationRead,
+    markConversationUnread,
+    toggleFavoriteConversation,
   } = useChat();
   const { tokens } = useTheme();
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<"all" | "unread" | "archived">("all");
+  const [filter, setFilter] = useState<InboxFilter>("all");
   const [selectedConv, setSelectedConv] = useState<ConversationSummary | null>(null);
 
-  const unreadThreadsCount = useMemo(
-    () => conversations.filter((c) => !c.isArchived && (c.unreadCount > 0 || c.isMarkedUnread)).length,
-    [conversations]
+  // Refresh local SQLite drafts whenever returning to Chats tab
+  useFocusEffect(
+    useCallback(() => {
+      void refreshDrafts();
+    }, [refreshDrafts])
   );
 
-  const archivedCount = useMemo(
-    () => conversations.filter((c) => c.isArchived).length,
-    [conversations]
+  const favoriteSet = useMemo(
+    () => new Set(favoriteConversationIds),
+    [favoriteConversationIds]
   );
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return conversations.filter((c) => {
-      if (filter === "archived" && !c.isArchived) return false;
-      if (filter !== "archived" && c.isArchived) return false;
-      if (filter === "unread" && c.unreadCount <= 0 && !c.isMarkedUnread) return false;
-      if (!q) return true;
-      const name = c.peer?.displayName ?? c.title ?? "";
-      return name.toLowerCase().includes(q) || (c.lastMessage?.body ?? "").toLowerCase().includes(q);
-    });
-  }, [conversations, query, filter]);
+  const counts = useMemo(() => {
+    const active = conversations.filter((c) => !c.isArchived);
+    return {
+      all: active.length,
+      unread: active.filter((c) => c.unreadCount > 0 || c.isMarkedUnread).length,
+      favorites: active.filter((c) => favoriteSet.has(c.id)).length,
+      groups: active.filter((c) => c.type === "group" || c.type === "channel").length,
+      archived: conversations.filter((c) => c.isArchived).length,
+    };
+  }, [conversations, favoriteSet]);
+
+  const filtered = useMemo(
+    () =>
+      filterConversations({
+        conversations,
+        filter,
+        favoriteIds: favoriteSet,
+        query,
+        drafts: draftsByConversation,
+      }),
+    [conversations, filter, favoriteSet, query, draftsByConversation]
+  );
+
+  const handleOpen = useCallback(
+    (item: ConversationSummary, name: string) => {
+      router.push({ pathname: "/chat/[id]", params: { id: item.id, title: name } });
+    },
+    [router]
+  );
+
+  const handleSwipePin = useCallback(
+    (item: ConversationSummary) => {
+      void updateConversationPrefs(item.id, { isPinned: !item.isPinned });
+    },
+    [updateConversationPrefs]
+  );
+
+  const handleSwipeArchive = useCallback(
+    (item: ConversationSummary) => {
+      void updateConversationPrefs(item.id, { isArchived: !item.isArchived });
+    },
+    [updateConversationPrefs]
+  );
+
+  const renderItem = useCallback(
+    ({ item }: { item: ConversationSummary }) => (
+      <ConversationRow
+        item={item}
+        currentUserId={user?.id ?? null}
+        draftText={draftsByConversation[item.id] ?? null}
+        isTyping={Boolean(typingByConversation[item.id])}
+        isFavorite={favoriteSet.has(item.id)}
+        tokens={tokens}
+        onOpen={handleOpen}
+        onLongPress={setSelectedConv}
+        onSwipePin={handleSwipePin}
+        onSwipeArchive={handleSwipeArchive}
+      />
+    ),
+    [
+      user?.id,
+      draftsByConversation,
+      typingByConversation,
+      favoriteSet,
+      tokens,
+      handleOpen,
+      handleSwipePin,
+      handleSwipeArchive,
+    ]
+  );
+
+  const emptyMessage = query.trim()
+    ? `No conversations matching "${query.trim()}".`
+    : filter === "unread"
+      ? "All caught up — no unread conversations."
+      : filter === "favorites"
+        ? "No favorites yet. Long-press any chat to add it to Favorites."
+        : filter === "groups"
+          ? "No group conversations yet."
+          : filter === "archived"
+            ? "No archived conversations. Swipe left on any chat to archive it."
+            : "No conversations yet. Find a contact to start chatting — online, offline, or nearby.";
 
   return (
     <GradientScreen>
       <View style={styles.container}>
-        <Text style={[styles.title, { color: tokens.textPrimary }]}>Chats</Text>
+        <Text style={[styles.title, { color: tokens.textPrimary }]}>
+          {filter === "archived" ? "Archived" : "Chats"}
+        </Text>
+
         <View style={[styles.searchBox, { backgroundColor: tokens.inputBg, borderColor: tokens.glassBorder }]}>
           <Search size={16} color={tokens.textMuted} />
           <TextInput
-            placeholder="Search conversations..."
+            placeholder="Search chats, previews, or drafts..."
             placeholderTextColor={tokens.textMuted}
             value={query}
             onChangeText={setQuery}
             style={[styles.searchInput, { color: tokens.textPrimary }]}
           />
+          {query.length > 0 && (
+            <Pressable onPress={() => setQuery("")} hitSlop={6}>
+              <X size={16} color={tokens.textMuted} />
+            </Pressable>
+          )}
         </View>
 
-        <View style={styles.chipRow}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipRow}>
+          {(
+            [
+              { key: "all", label: `All (${counts.all})` },
+              { key: "unread", label: `Unread (${counts.unread})` },
+              { key: "favorites", label: `Favorites (${counts.favorites})` },
+              { key: "groups", label: `Groups (${counts.groups})` },
+            ] as Array<{ key: InboxFilter; label: string }>
+          ).map((c) => {
+            const active = filter === c.key;
+            return (
+              <Pressable
+                key={c.key}
+                onPress={() => setFilter(c.key)}
+                style={[
+                  styles.chip,
+                  {
+                    backgroundColor: active ? tokens.accent.soft : tokens.inputBg,
+                    borderColor: active ? tokens.accent.main : tokens.glassBorder,
+                  },
+                ]}
+              >
+                <Text style={[styles.chipText, { color: active ? tokens.accent.main : tokens.textSecondary }]}>
+                  {c.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+
+        {/* Dedicated Archived folder row */}
+        {counts.archived > 0 && filter !== "archived" && !query.trim() && (
+          <Pressable onPress={() => setFilter("archived")}>
+            <GlassCard padding={11}>
+              <View style={styles.archiveRow}>
+                <Archive size={16} color={tokens.accent.main} />
+                <Text style={[styles.archiveText, { color: tokens.textPrimary }]}>Archived</Text>
+                <Text style={[styles.archiveCount, { color: tokens.textMuted }]}>
+                  {counts.archived}
+                </Text>
+              </View>
+            </GlassCard>
+          </Pressable>
+        )}
+
+        {filter === "archived" && (
           <Pressable
             onPress={() => setFilter("all")}
-            style={[
-              styles.chip,
-              {
-                backgroundColor: filter === "all" ? tokens.accent.soft : tokens.inputBg,
-                borderColor: filter === "all" ? tokens.accent.main : tokens.glassBorder,
-              },
-            ]}
+            style={[styles.backToAllBtn, { borderColor: tokens.glassBorder }]}
           >
-            <Text style={[styles.chipText, { color: filter === "all" ? tokens.accent.main : tokens.textSecondary }]}>
-              All ({conversations.filter((c) => !c.isArchived).length})
+            <Text style={[styles.chipText, { color: tokens.accent.main }]}>
+              ← Back to all chats
             </Text>
           </Pressable>
-          <Pressable
-            onPress={() => setFilter("unread")}
-            style={[
-              styles.chip,
-              {
-                backgroundColor: filter === "unread" ? tokens.accent.soft : tokens.inputBg,
-                borderColor: filter === "unread" ? tokens.accent.main : tokens.glassBorder,
-              },
-            ]}
-          >
-            <Text style={[styles.chipText, { color: filter === "unread" ? tokens.accent.main : tokens.textSecondary }]}>
-              Unread ({unreadThreadsCount})
-            </Text>
-          </Pressable>
-          <Pressable
-            onPress={() => setFilter("archived")}
-            style={[
-              styles.chip,
-              {
-                backgroundColor: filter === "archived" ? tokens.accent.soft : tokens.inputBg,
-                borderColor: filter === "archived" ? tokens.accent.main : tokens.glassBorder,
-              },
-            ]}
-          >
-            <Text style={[styles.chipText, { color: filter === "archived" ? tokens.accent.main : tokens.textSecondary }]}>
-              Archived ({archivedCount})
-            </Text>
-          </Pressable>
-        </View>
+        )}
 
         {(!socketConnected || pendingOutboxCount > 0 || failedOutboxCount > 0) && (
           <Pressable
@@ -153,6 +259,10 @@ export default function ChatsTabScreen() {
         <FlatList
           data={filtered}
           keyExtractor={(item) => item.id}
+          renderItem={renderItem}
+          initialNumToRender={16}
+          maxToRenderPerBatch={12}
+          windowSize={9}
           refreshControl={
             <RefreshControl
               refreshing={syncing}
@@ -166,94 +276,14 @@ export default function ChatsTabScreen() {
           contentContainerStyle={styles.list}
           ListEmptyComponent={
             <GlassCard>
-              <Text style={[styles.empty, { color: tokens.textSecondary }]}>
-                {filter === "unread"
-                  ? "All caught up — no unread conversations."
-                  : filter === "archived"
-                    ? "No archived conversations. Long-press any chat to archive it."
-                    : "No conversations yet. Find a contact to start chatting — online, offline, or nearby."}
-              </Text>
+              <View style={styles.emptyWrap}>
+                <MessageSquare size={26} color={tokens.textMuted} />
+                <Text style={[styles.empty, { color: tokens.textSecondary }]}>
+                  {emptyMessage}
+                </Text>
+              </View>
             </GlassCard>
           }
-          renderItem={({ item }) => {
-            const name = item.peer?.displayName ?? item.title ?? "Conversation";
-            const isOnline = Boolean(item.peer?.isOnline);
-            const isTyping = Boolean(typingByConversation[item.id]);
-            const isMuted = Boolean(item.mutedUntil && new Date(item.mutedUntil).getTime() > Date.now());
-            const timeLabel = formatShortTimestamp(item.lastMessage?.createdAt ?? item.lastMessageAt);
-            return (
-              <Pressable
-                onPress={() => router.push({ pathname: "/chat/[id]", params: { id: item.id, title: name } })}
-                onLongPress={() => setSelectedConv(item)}
-              >
-                <GlassCard padding={14}>
-                  <View style={styles.row}>
-                    <View style={[styles.avatar, { backgroundColor: tokens.accent.soft }]}>
-                      <Text style={[styles.avatarText, { color: tokens.accent.main }]}>
-                        {name.slice(0, 2).toUpperCase()}
-                      </Text>
-                      {isOnline && (
-                        <View
-                          style={[
-                            styles.onlineDot,
-                            { borderColor: tokens.isDark ? "#0b1120" : "#f8fafc" },
-                          ]}
-                        />
-                      )}
-                    </View>
-                    <View style={styles.meta}>
-                      <View style={styles.topRow}>
-                        <View style={styles.nameRow}>
-                          <Text style={[styles.convName, { color: tokens.textPrimary }]} numberOfLines={1}>
-                            {name}
-                          </Text>
-                          {item.isPinned && <Pin size={12} color={tokens.textMuted} />}
-                          {isMuted && <BellOff size={12} color={tokens.textMuted} />}
-                        </View>
-                        <Text
-                          style={[
-                            styles.timeLabel,
-                            { color: item.unreadCount > 0 ? tokens.accent.main : tokens.textMuted },
-                          ]}
-                        >
-                          {timeLabel}
-                        </Text>
-                      </View>
-                      <View style={styles.bottomRow}>
-                        {isTyping ? (
-                          <Text style={[styles.preview, { color: tokens.accent.main, fontWeight: "600", flex: 1 }]}>
-                            typing...
-                          </Text>
-                        ) : (
-                          <View style={[styles.previewRow, { flex: 1 }]}>
-                            {item.lastMessage?.senderId === user?.id &&
-                              !item.lastMessage?.deletedForAllAt &&
-                              item.lastMessage?.deliveryStatus && (
-                                <DeliveryTicks
-                                  status={item.lastMessage.deliveryStatus}
-                                  color={tokens.textMuted}
-                                  readColor={tokens.isDark ? "#38bdf8" : "#0284c7"}
-                                />
-                              )}
-                            <Text style={[styles.preview, { color: tokens.textMuted, flex: 1 }]} numberOfLines={1}>
-                              {item.lastMessage?.deletedForAllAt
-                                ? "This message was deleted."
-                                : item.lastMessage?.body ?? "No messages yet"}
-                            </Text>
-                          </View>
-                        )}
-                        {item.unreadCount > 0 && (
-                          <View style={[styles.badge, { backgroundColor: tokens.accent.main }]}>
-                            <Text style={styles.badgeText}>{item.unreadCount > 99 ? "99+" : item.unreadCount}</Text>
-                          </View>
-                        )}
-                      </View>
-                    </View>
-                  </View>
-                </GlassCard>
-              </Pressable>
-            );
-          }}
         />
       </View>
 
@@ -277,6 +307,8 @@ export default function ChatsTabScreen() {
               const isMuted = Boolean(
                 selectedConv.mutedUntil && new Date(selectedConv.mutedUntil).getTime() > Date.now()
               );
+              const isFav = favoriteSet.has(selectedConv.id);
+              const isUnread = selectedConv.unreadCount > 0 || selectedConv.isMarkedUnread;
               const title = selectedConv.peer?.displayName ?? selectedConv.title ?? "Conversation";
               return (
                 <>
@@ -294,6 +326,40 @@ export default function ChatsTabScreen() {
                     <Pin size={18} color={tokens.accent.main} />
                     <Text style={[styles.sheetText, { color: tokens.textPrimary }]}>
                       {selectedConv.isPinned ? "Unpin conversation" : "Pin conversation"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.sheetRow}
+                    onPress={() => {
+                      const target = selectedConv;
+                      setSelectedConv(null);
+                      void toggleFavoriteConversation(target.id);
+                    }}
+                  >
+                    <Star size={18} color="#f59e0b" fill={isFav ? "#f59e0b" : "none"} />
+                    <Text style={[styles.sheetText, { color: tokens.textPrimary }]}>
+                      {isFav ? "Remove from Favorites" : "Add to Favorites"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.sheetRow}
+                    onPress={() => {
+                      const target = selectedConv;
+                      setSelectedConv(null);
+                      if (isUnread) {
+                        markConversationRead(target.id);
+                      } else {
+                        void markConversationUnread(target.id);
+                      }
+                    }}
+                  >
+                    {isUnread ? (
+                      <CheckCheck size={18} color={tokens.success} />
+                    ) : (
+                      <Mail size={18} color={tokens.accent.main} />
+                    )}
+                    <Text style={[styles.sheetText, { color: tokens.textPrimary }]}>
+                      {isUnread ? "Mark as Read" : "Mark as Unread"}
                     </Text>
                   </Pressable>
                   <Pressable
@@ -342,39 +408,42 @@ export default function ChatsTabScreen() {
 const styles = StyleSheet.create({
   container: { flex: 1, paddingHorizontal: 16, paddingTop: 12, gap: 10 },
   title: { fontSize: 28, fontWeight: "800" },
-  searchBox: { flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 14, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 10 },
-  searchInput: { flex: 1, fontSize: 14 },
-  chipRow: { flexDirection: "row", gap: 8 },
-  chip: { borderRadius: 999, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 6 },
-  chipText: { fontSize: 12, fontWeight: "700" },
-  list: { gap: 10, paddingBottom: 24 },
-  row: { flexDirection: "row", alignItems: "center", gap: 12 },
-  avatar: { width: 46, height: 46, borderRadius: 23, alignItems: "center", justifyContent: "center" },
-  avatarText: { fontWeight: "700", fontSize: 15 },
-  onlineDot: {
-    position: "absolute",
-    right: 0,
-    bottom: 0,
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: "#22c55e",
-    borderWidth: 2,
+  searchBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderRadius: 14,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
-  topRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-  bottomRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-  nameRow: { flexDirection: "row", alignItems: "center", gap: 5, flex: 1 },
-  timeLabel: { fontSize: 11, fontWeight: "600" },
-  meta: { flex: 1, gap: 4 },
-  convName: { fontSize: 15, fontWeight: "700", flexShrink: 1 },
-  preview: { fontSize: 13 },
-  previewRow: { flexDirection: "row", alignItems: "center", gap: 4 },
-  statusBanner: { flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 12, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 8 },
+  searchInput: { flex: 1, fontSize: 14 },
+  chipRow: { gap: 8, paddingRight: 8 },
+  chip: { borderRadius: 999, borderWidth: 1, paddingHorizontal: 13, paddingVertical: 6 },
+  chipText: { fontSize: 12, fontWeight: "700" },
+  archiveRow: { flexDirection: "row", alignItems: "center", gap: 10 },
+  archiveText: { fontSize: 14, fontWeight: "700", flex: 1 },
+  archiveCount: { fontSize: 12, fontWeight: "700" },
+  backToAllBtn: { alignSelf: "flex-start", borderWidth: 1, borderRadius: 999, paddingHorizontal: 12, paddingVertical: 5 },
+  list: { gap: 10, paddingBottom: 24 },
+  statusBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
   statusBannerText: { color: "#fde68a", fontSize: 12, fontWeight: "600", flex: 1 },
-  badge: { minWidth: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", paddingHorizontal: 6 },
-  badgeText: { color: "#fff", fontSize: 11, fontWeight: "700" },
+  emptyWrap: { alignItems: "center", gap: 8, paddingVertical: 10 },
   empty: { fontSize: 13, textAlign: "center", lineHeight: 20 },
-  sheetBackdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.55)", justifyContent: "flex-end", padding: 16 },
+  sheetBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.55)",
+    justifyContent: "flex-end",
+    padding: 16,
+  },
   sheetCard: { borderRadius: 20, borderWidth: 1, padding: 16, gap: 4 },
   sheetTitle: { fontSize: 16, fontWeight: "800", paddingHorizontal: 8, paddingBottom: 8 },
   sheetRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 12, paddingHorizontal: 8 },

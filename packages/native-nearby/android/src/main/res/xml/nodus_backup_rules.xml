@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+  <exclude domain="database" path="." />
+  <exclude domain="sharedpref" path="nodus_native_bridge_v1.xml" />
+  <exclude domain="file" path="nodus_private_attachments" />
+  <exclude domain="external" path="." />
+</full-backup-content>

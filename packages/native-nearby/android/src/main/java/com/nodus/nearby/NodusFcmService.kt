@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 
@@ -16,23 +17,24 @@ import com.google.firebase.messaging.RemoteMessage
  * Native FirebaseMessagingService handling high-priority DATA-ONLY FCM payloads
  * even when Nodus is backgrounded, killed, or the screen is locked.
  *
- *  - `type=call_invite`:
- *      1. Registers incoming call with Telecom `NodusCallConnectionService`.
- *      2. Starts native ringtone & vibration (respecting ringer mode).
- *      3. Posts a `CATEGORY_CALL` notification with `setFullScreenIntent`
- *         targeting `NodusIncomingCallActivity` + native Answer / Decline actions.
- *  - `type=message`:
- *      1. Deduplicates natively via `NodusNativePrefs.claimMessageNotificationId`.
- *      2. Posts a conversation-grouped notification (`setGroup`) + summary.
- *      3. Sends a genuine zero-wake `POST /api/v1/messages/delivered` ACK from
- *         Kotlin (never a read receipt!).
+ *  - `type=call_invite`: Telecom ConnectionService + full-screen lock-screen UI + Answer/Decline.
+ *  - `type=call_cancelled`: Stops ringtone & dismisses ringing notification across devices.
+ *  - `type=call_missed`: Dismisses ringing notification & posts Missed Call alert.
+ *  - `type=message`: Zero-wake `/delivered` ACK, dedup, privacy redaction, channel routing
+ *    (`nodus_messages` / `nodus_groups`), grouped inbox summary, inline Reply & Mark as Read.
  */
 class NodusFcmService : FirebaseMessagingService() {
 
   companion object {
     const val CHANNEL_MESSAGES = "nodus_messages"
+    const val CHANNEL_GROUPS = "nodus_groups"
     const val CHANNEL_CALLS = "nodus_calls"
     const val CHANNEL_UPDATES = "nodus_updates"
+  }
+
+  override fun onNewToken(token: String) {
+    super.onNewToken(token)
+    NodusNativePrefs.postPushTokenAsync(applicationContext, token)
   }
 
   override fun onMessageReceived(remoteMessage: RemoteMessage) {
@@ -43,9 +45,53 @@ class NodusFcmService : FirebaseMessagingService() {
 
     when (data["type"]) {
       "call_invite" -> handleIncomingCall(data)
+      "call_cancelled" -> handleCallCancelled(data)
+      "call_missed" -> handleMissedCall(data)
       "message" -> handleIncomingMessage(data)
       "app_update" -> handleAppUpdate(data)
     }
+  }
+
+  private fun handleCallCancelled(data: Map<String, String>) {
+    val callId = data["callId"] ?: return
+    NodusCallAudio.stopRingtone()
+    NodusCallConnectionService.disconnectCall(callId)
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    nm.cancel(NodusCallActionReceiver.callNotificationId(callId))
+  }
+
+  private fun handleMissedCall(data: Map<String, String>) {
+    val callId = data["callId"] ?: return
+    val callerName = data["title"] ?: "Caller"
+    val mediaKind = data["mediaKind"] ?: "audio"
+
+    // Clean up any active ringing notification first
+    NodusCallAudio.stopRingtone()
+    NodusCallConnectionService.disconnectCall(callId)
+    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    nm.cancel(NodusCallActionReceiver.callNotificationId(callId))
+
+    val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse("nodus://calls")).apply {
+      setPackage(packageName)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+    }
+    val pi = PendingIntent.getActivity(
+      applicationContext,
+      ("missed:$callId").hashCode(),
+      openIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+    val kindLabel = if (mediaKind == "video") "Missed video call" else "Missed voice call"
+    val notif = NotificationCompat.Builder(applicationContext, CHANNEL_CALLS)
+      .setSmallIcon(applicationInfo.icon)
+      .setContentTitle(kindLabel)
+      .setContentText("From $callerName")
+      .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setAutoCancel(true)
+      .setContentIntent(pi)
+      .build()
+    nm.notify(("missed:$callId").hashCode(), notif)
   }
 
   private fun handleIncomingCall(data: Map<String, String>) {
@@ -121,21 +167,46 @@ class NodusFcmService : FirebaseMessagingService() {
   private fun handleIncomingMessage(data: Map<String, String>) {
     val messageId = data["messageId"] ?: ""
     val conversationId = data["conversationId"] ?: "general"
-    val title = data["title"] ?: "New message"
-    val body = data["body"] ?: "New message"
+    val rawTitle = data["title"] ?: "New message"
+    val rawBody = data["body"] ?: "New message"
+    val isGroup = data["isGroup"] == "1" || data["channelId"] == CHANNEL_GROUPS
+    val prefs = NodusNativePrefs.getNotificationPrefs(applicationContext)
 
-    // 1. Send genuine zero-wake delivery ACK to backend even if JS is dead!
+    // 1. Always send genuine zero-wake delivery ACK to backend even if suppressed or JS is dead!
     if (messageId.isNotBlank()) {
       NodusNativePrefs.postDeliveredAckAsync(applicationContext, messageId)
     }
 
-    // 2. Deduplicate notification display by messageId
+    // 2. Respect group notifications toggle
+    if (isGroup && !prefs.groupNotificationsEnabled) {
+      return
+    }
+
+    // 3. Deduplicate notification display by stable messageId
     if (messageId.isNotBlank() && !NodusNativePrefs.claimMessageNotificationId(applicationContext, messageId)) {
       return
     }
 
+    // 4. Suppress system notification if the user is actively viewing this exact conversation
+    if (NodusNativePrefs.getActiveConversationId(applicationContext) == conversationId) {
+      return
+    }
+
+    // 5. Apply user notification privacy controls
+    val displayTitle = if (prefs.senderNameOnly && !prefs.showPreviews) rawTitle else rawTitle
+    val displayBody = when {
+      !prefs.showPreviews -> "New message"
+      prefs.senderNameOnly -> "New message"
+      else -> rawBody
+    }
+    val channelId = if (isGroup) CHANNEL_GROUPS else CHANNEL_MESSAGES
+    val notifId = if (messageId.isNotBlank()) ("msg:$messageId").hashCode() else System.currentTimeMillis().toInt()
+    val summaryId = ("summary:$conversationId").hashCode()
+    val groupKey = "nodus_conv_$conversationId"
+    val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+
     val deepLink = Uri.parse(
-      "nodus://chat/${Uri.encode(conversationId)}?title=${Uri.encode(title)}"
+      "nodus://chat/${Uri.encode(conversationId)}?title=${Uri.encode(rawTitle)}"
     )
     val openIntent = Intent(Intent.ACTION_VIEW, deepLink).apply {
       setPackage(packageName)
@@ -145,37 +216,106 @@ class NodusFcmService : FirebaseMessagingService() {
       applicationContext,
       ("msg:$conversationId").hashCode(),
       openIntent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      piFlags
     )
 
-    val groupKey = "nodus_conv_$conversationId"
-    val notifId = if (messageId.isNotBlank()) ("msg:$messageId").hashCode() else System.currentTimeMillis().toInt()
-    val summaryId = ("summary:$conversationId").hashCode()
+    // Inline RemoteInput Reply action (requires MUTABLE PendingIntent on Android 12+)
+    val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+    } else {
+      PendingIntent.FLAG_UPDATE_CURRENT
+    }
+    val replyIntent = Intent(applicationContext, NodusMessageActionReceiver::class.java).apply {
+      action = NodusMessageActionReceiver.ACTION_REPLY
+      putExtra(NodusMessageActionReceiver.EXTRA_CONVERSATION_ID, conversationId)
+      putExtra(NodusMessageActionReceiver.EXTRA_NOTIF_ID, notifId)
+      putExtra(NodusMessageActionReceiver.EXTRA_TITLE, rawTitle)
+      putExtra(NodusMessageActionReceiver.EXTRA_CHANNEL_ID, channelId)
+    }
+    val replyPendingIntent = PendingIntent.getBroadcast(
+      applicationContext,
+      ("reply:$conversationId").hashCode(),
+      replyIntent,
+      replyFlags
+    )
+    val remoteInput = RemoteInput.Builder(NodusMessageActionReceiver.KEY_REPLY_TEXT)
+      .setLabel("Reply")
+      .build()
+    val replyAction = NotificationCompat.Action.Builder(0, "Reply", replyPendingIntent)
+      .addRemoteInput(remoteInput)
+      .setAllowGeneratedReplies(true)
+      .build()
 
-    val messageNotif = NotificationCompat.Builder(applicationContext, CHANNEL_MESSAGES)
+    val markReadIntent = Intent(applicationContext, NodusMessageActionReceiver::class.java).apply {
+      action = NodusMessageActionReceiver.ACTION_MARK_READ
+      putExtra(NodusMessageActionReceiver.EXTRA_CONVERSATION_ID, conversationId)
+      putExtra(NodusMessageActionReceiver.EXTRA_NOTIF_ID, notifId)
+    }
+    val markReadPendingIntent = PendingIntent.getBroadcast(
+      applicationContext,
+      ("read:$conversationId").hashCode(),
+      markReadIntent,
+      piFlags
+    )
+
+    val dismissIntent = Intent(applicationContext, NodusMessageActionReceiver::class.java).apply {
+      action = NodusMessageActionReceiver.ACTION_DISMISS
+      putExtra(NodusMessageActionReceiver.EXTRA_CONVERSATION_ID, conversationId)
+    }
+    val dismissPendingIntent = PendingIntent.getBroadcast(
+      applicationContext,
+      ("dismiss:$conversationId").hashCode(),
+      dismissIntent,
+      piFlags
+    )
+
+    val builder = NotificationCompat.Builder(applicationContext, channelId)
       .setSmallIcon(applicationInfo.icon)
-      .setContentTitle(title)
-      .setContentText(body)
+      .setContentTitle(displayTitle)
+      .setContentText(displayBody)
       .setCategory(NotificationCompat.CATEGORY_MESSAGE)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setAutoCancel(true)
       .setGroup(groupKey)
       .setContentIntent(openPendingIntent)
-      .build()
+      .setDeleteIntent(dismissPendingIntent)
+      .addAction(replyAction)
+      .addAction(0, "Mark as Read", markReadPendingIntent)
 
-    val summaryNotif = NotificationCompat.Builder(applicationContext, CHANNEL_MESSAGES)
+    if (!prefs.soundEnabled) builder.setSound(null)
+    if (!prefs.vibrationEnabled) builder.setVibrate(longArrayOf(0L))
+
+    if (prefs.hideLockScreenContent) {
+      val publicVersion = NotificationCompat.Builder(applicationContext, channelId)
+        .setSmallIcon(applicationInfo.icon)
+        .setContentTitle("Nodus")
+        .setContentText("New message")
+        .build()
+      builder.setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .setPublicVersion(publicVersion)
+    } else {
+      builder.setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+    }
+
+    val summaryNotif = NotificationCompat.Builder(applicationContext, channelId)
       .setSmallIcon(applicationInfo.icon)
-      .setContentTitle(title)
+      .setContentTitle(displayTitle)
       .setContentText("New messages")
-      .setStyle(NotificationCompat.InboxStyle().addLine(body).setSummaryText(title))
+      .setStyle(NotificationCompat.InboxStyle().addLine(displayBody).setSummaryText(displayTitle))
       .setGroup(groupKey)
       .setGroupSummary(true)
       .setAutoCancel(true)
       .setContentIntent(openPendingIntent)
+      .setDeleteIntent(dismissPendingIntent)
+      .setVisibility(
+        if (prefs.hideLockScreenContent) NotificationCompat.VISIBILITY_PRIVATE
+        else NotificationCompat.VISIBILITY_PUBLIC
+      )
       .build()
 
+    NodusNativePrefs.trackConversationNotificationId(applicationContext, conversationId, notifId)
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    nm.notify(notifId, messageNotif)
+    nm.notify(notifId, builder.build())
     nm.notify(summaryId, summaryNotif)
   }
 
@@ -209,6 +349,9 @@ class NodusFcmService : FirebaseMessagingService() {
     val msgCh = NotificationChannel(CHANNEL_MESSAGES, "Messages", NotificationManager.IMPORTANCE_HIGH).apply {
       enableVibration(true)
     }
+    val groupCh = NotificationChannel(CHANNEL_GROUPS, "Group Messages", NotificationManager.IMPORTANCE_HIGH).apply {
+      enableVibration(true)
+    }
     val callCh = NotificationChannel(CHANNEL_CALLS, "Voice & Video Calls", NotificationManager.IMPORTANCE_HIGH).apply {
       enableVibration(true)
       lockscreenVisibility = Notification.VISIBILITY_PUBLIC
@@ -217,6 +360,7 @@ class NodusFcmService : FirebaseMessagingService() {
       enableVibration(true)
     }
     nm.createNotificationChannel(msgCh)
+    nm.createNotificationChannel(groupCh)
     nm.createNotificationChannel(callCh)
     nm.createNotificationChannel(updCh)
   }

@@ -238,7 +238,7 @@ export function createAdminAppReleasesRouter(deps: {
         }
 
         const storagePath = buildStoragePath(body.versionName, body.apkFilename);
-        const signed = await storage.createSignedUploadUrl(storagePath);
+        const signed = await storage.createSignedUploadUrl(storagePath, body.fileSizeBytes);
 
         const release = await releasesStore.createUploadingRelease({
           platform: body.platform,

@@ -21,19 +21,60 @@ const FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
 export interface PushPayload {
   title: string;
   body: string;
-  channelId: "nodus_messages" | "nodus_calls" | "nodus_updates";
+  channelId: "nodus_messages" | "nodus_groups" | "nodus_calls" | "nodus_updates";
   data: Record<string, string>;
   sound?: "default" | null;
+  /** Conversation ID used to filter out muted members server-side before dispatching push. */
+  conversationId?: string;
+  /** Whether this push belongs to a group or channel conversation. */
+  isGroup?: boolean;
   /** Stable dedup/collapse tag (e.g. "msg:<messageId>") so Android/iOS replace duplicates natively. */
   tag?: string;
   /** Conversation grouping key (e.g. conversationId) for APNs thread-id. */
   threadId?: string;
 }
 
+export interface ConversationPushMeta {
+  isGroup: boolean;
+  title: string | null;
+}
+
 export interface PushNotifier {
   notifyUsers(recipientUserIds: string[], payload: PushPayload): Promise<void>;
   notifyAllAndroidUsers(payload: PushPayload): Promise<void>;
   getSenderDisplayName(senderUserId: string): Promise<string>;
+  getConversationPushMeta(conversationId: string): Promise<ConversationPushMeta>;
+}
+
+const DATA_ONLY_ANDROID_TYPES = new Set([
+  "call_invite",
+  "call_cancelled",
+  "call_missed",
+  "message",
+]);
+
+function isTransientStatus(status: number): boolean {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  maxRetries = 1
+): Promise<Response> {
+  let attempt = 0;
+  while (true) {
+    try {
+      const resp = await fetch(url, init);
+      if (!isTransientStatus(resp.status) || attempt >= maxRetries) {
+        return resp;
+      }
+    } catch (err) {
+      if (attempt >= maxRetries) throw err;
+    }
+    attempt += 1;
+    await new Promise((r) => setTimeout(r, 400 * attempt));
+  }
 }
 
 interface FirebaseServiceAccount {
@@ -116,11 +157,12 @@ export function createPushNotifier(
       rows.map(async (r) => {
         try {
           const msgType = payload.data.type ?? "";
-          // Use high-priority DATA-ONLY FCM messages on Android for incoming calls and
-          // messages so `NodusFcmService` ALWAYS wakes natively (even when JS is closed)
-          // to post grouped notifications, trigger ConnectionService/full-screen call UI,
+          // Use high-priority DATA-ONLY FCM messages on Android for incoming calls,
+          // call cancellations/missed alerts, and messages so `NodusFcmService` ALWAYS wakes
+          // natively (even when JS is closed) to post grouped notifications, respect privacy
+          // settings, trigger ConnectionService/full-screen call UI, cancel ringing alerts,
           // and send real zero-wake `/api/v1/messages/delivered` ACKs from Kotlin!
-          const useDataOnlyAndroid = msgType === "call_invite" || msgType === "message";
+          const useDataOnlyAndroid = DATA_ONLY_ANDROID_TYPES.has(msgType);
           const dataPayload: Record<string, string> = {
             ...payload.data,
             title: payload.title,
@@ -169,7 +211,7 @@ export function createPushNotifier(
                 data: dataPayload,
               };
 
-          const resp = await fetch(url, {
+          const resp = await fetchWithRetry(url, {
             method: "POST",
             headers: {
               Authorization: `Bearer ${accessToken}`,
@@ -179,7 +221,10 @@ export function createPushNotifier(
           });
           if (!resp.ok) {
             const errBody = await resp.text().catch(() => "");
-            if (resp.status === 404 || /UNREGISTERED|NOT_FOUND/i.test(errBody)) {
+            if (
+              resp.status === 404 ||
+              /UNREGISTERED|NOT_FOUND|registration token is not a valid FCM/i.test(errBody)
+            ) {
               deadIds.push(r.id);
             } else {
               logger.warn({ status: resp.status }, "FCM v1 send returned non-OK status");
@@ -223,7 +268,7 @@ export function createPushNotifier(
     for (let i = 0; i < messages.length; i += 100) {
       const chunk = messages.slice(i, i + 100);
       const chunkRows = validRows.slice(i, i + 100);
-      const resp = await fetch(EXPO_PUSH_ENDPOINT, {
+      const resp = await fetchWithRetry(EXPO_PUSH_ENDPOINT, {
         method: "POST",
         headers: {
           Accept: "application/json",
@@ -288,16 +333,51 @@ export function createPushNotifier(
       }
     },
 
+    async getConversationPushMeta(conversationId: string): Promise<ConversationPushMeta> {
+      if (!pool || !conversationId) return { isGroup: false, title: null };
+      try {
+        const res = await pool.query(
+          "SELECT type, title FROM public.conversations WHERE id = $1 LIMIT 1",
+          [conversationId]
+        );
+        const row = res.rows[0];
+        if (!row) return { isGroup: false, title: null };
+        const type = String(row.type ?? "direct");
+        return {
+          isGroup: type === "group" || type === "channel",
+          title: row.title ? String(row.title) : null,
+        };
+      } catch {
+        return { isGroup: false, title: null };
+      }
+    },
+
     async notifyUsers(recipientUserIds: string[], payload: PushPayload): Promise<void> {
       const uniqueIds = [...new Set(recipientUserIds.filter(Boolean))];
       if (!pool || uniqueIds.length === 0) return;
 
       try {
-        const res = await pool.query(
-          `SELECT id, provider, token FROM public.push_tokens
-           WHERE user_id = ANY($1::uuid[]) AND provider IN ('fcm', 'expo') AND enabled = true`,
-          [uniqueIds]
-        );
+        const res = payload.conversationId
+          ? await pool.query(
+              `SELECT pt.id, pt.provider, pt.token
+               FROM public.push_tokens pt
+               WHERE pt.user_id = ANY($1::uuid[])
+                 AND pt.provider IN ('fcm', 'expo')
+                 AND pt.enabled = true
+                 AND NOT EXISTS (
+                   SELECT 1 FROM public.conversation_members cm
+                   WHERE cm.conversation_id = $2::uuid
+                     AND cm.user_id = pt.user_id
+                     AND cm.muted_until IS NOT NULL
+                     AND cm.muted_until > NOW()
+                 )`,
+              [uniqueIds, payload.conversationId]
+            )
+          : await pool.query(
+              `SELECT id, provider, token FROM public.push_tokens
+               WHERE user_id = ANY($1::uuid[]) AND provider IN ('fcm', 'expo') AND enabled = true`,
+              [uniqueIds]
+            );
         await dispatchRows(
           res.rows.map((r) => ({
             id: String(r.id),

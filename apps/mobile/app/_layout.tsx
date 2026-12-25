@@ -9,14 +9,19 @@ import { ActiveCallBanner } from "@/components/ActiveCallBanner";
 import { AppUpdateBanner } from "@/components/AppUpdateBanner";
 import { AuthProvider } from "@/context/AuthContext";
 import { CallProvider, useMobileCalls } from "@/context/CallContext";
-import { ChatProvider } from "@/context/ChatContext";
+import { ChatProvider, useChat } from "@/context/ChatContext";
 import { NearbyProvider } from "@/context/NearbyContext";
 import { ThemeProvider, useTheme } from "@/context/ThemeContext";
+import {
+  claimNotificationResponseKey,
+  dismissConversationNotifications,
+} from "@/lib/notifications";
 
 function RootNavigator() {
   const router = useRouter();
   const { tokens } = useTheme();
   const { hydrateIncomingCall, declineCallById } = useMobileCalls();
+  const { sendMessage, markConversationRead } = useChat();
 
   useEffect(() => {
     const handleDeepLink = (rawUrl: string | null) => {
@@ -24,8 +29,10 @@ function RootNavigator() {
       const parsed = Linking.parse(rawUrl);
       const path = parsed.path ?? parsed.hostname ?? "";
       const q = (parsed.queryParams ?? {}) as Record<string, string | undefined>;
-      if ((path === "call" || rawUrl.startsWith("nodus://call")) && q.callId) {
+      if ((path === "call" || rawUrl.startsWith("nodus://call?")) && q.callId) {
         void hydrateIncomingCall(q.callId, q.autoAccept === "1");
+      } else if (path === "calls" || rawUrl.startsWith("nodus://calls")) {
+        router.push("/calls");
       } else if (path.startsWith("chat/")) {
         const chatId = path.replace("chat/", "").trim();
         if (chatId) {
@@ -37,15 +44,31 @@ function RootNavigator() {
       }
     };
 
-    void Linking.getInitialURL().then(handleDeepLink);
-    const linkSub = Linking.addEventListener("url", (ev) => handleDeepLink(ev.url));
-
-    const sub = Notifications.addNotificationResponseReceivedListener((response) => {
+    const handleNotificationResponse = (response: Notifications.NotificationResponse | null) => {
+      if (!response) return;
       const actionId = response.actionIdentifier;
+      const reqId = response.notification.request.identifier;
+      const responseKey = `${reqId}:${actionId}`;
+      if (!claimNotificationResponseKey(responseKey)) return;
+
       const data = response.notification.request.content.data as
         | { type?: string; conversationId?: string; callId?: string; title?: string }
         | undefined;
       if (data?.type === "message" && data.conversationId) {
+        if (actionId === "reply_message") {
+          const replyText = (response.userText ?? "").trim();
+          if (replyText) {
+            void sendMessage(data.conversationId, replyText);
+            void markConversationRead(data.conversationId);
+            void dismissConversationNotifications(data.conversationId);
+          }
+          return;
+        }
+        if (actionId === "mark_read") {
+          void markConversationRead(data.conversationId);
+          void dismissConversationNotifications(data.conversationId);
+          return;
+        }
         router.push({
           pathname: "/chat/[id]",
           params: { id: data.conversationId, title: data.title ?? "Conversation" },
@@ -58,15 +81,25 @@ function RootNavigator() {
         } else {
           router.push("/call");
         }
+      } else if (data?.type === "call_missed") {
+        router.push("/calls");
       } else if (data?.type === "app_update") {
         router.push("/(tabs)/settings");
       }
-    });
+    };
+
+    void Linking.getInitialURL().then(handleDeepLink);
+    void Notifications.getLastNotificationResponseAsync()
+      .then(handleNotificationResponse)
+      .catch(() => {});
+
+    const linkSub = Linking.addEventListener("url", (ev) => handleDeepLink(ev.url));
+    const sub = Notifications.addNotificationResponseReceivedListener(handleNotificationResponse);
     return () => {
       linkSub.remove();
       sub.remove();
     };
-  }, [router, hydrateIncomingCall, declineCallById]);
+  }, [router, hydrateIncomingCall, declineCallById, sendMessage, markConversationRead]);
 
   return (
     <>

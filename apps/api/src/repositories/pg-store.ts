@@ -515,7 +515,7 @@ export class PostgresStore implements NodusStore {
     return res.rowCount === 0;
   }
 
-  async updateProfile(userId: string, patch: UpdateProfileInput): Promise<Profile> {
+  async updateProfile(userId: string, patch: UpdateProfileInput & { avatarUrl?: string | null }): Promise<Profile> {
     const sets: string[] = [];
     const values: unknown[] = [];
     let idx = 1;
@@ -531,6 +531,10 @@ export class PostgresStore implements NodusStore {
     if (patch.bio !== undefined) {
       sets.push(`bio = $${idx++}`);
       values.push(patch.bio);
+    }
+    if (patch.avatarUrl !== undefined) {
+      sets.push(`avatar_url = $${idx++}`);
+      values.push(patch.avatarUrl);
     }
     if (patch.statusText !== undefined) {
       sets.push(`status_text = $${idx++}`);

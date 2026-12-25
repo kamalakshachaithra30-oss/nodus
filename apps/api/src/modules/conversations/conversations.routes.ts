@@ -151,6 +151,9 @@ export function createConversationsRouter(
           req.body
         );
         await invalidateConversationForUsers(cache, String(req.params.id), [req.auth!.userId]);
+        getRealtime()?.emitToUsers([req.auth!.userId], SOCKET_EVENTS.CONVERSATION_UPDATED, {
+          conversationId: String(req.params.id),
+        });
         sendSuccess(res, { conversation });
       } catch (err) {
         next(err);
@@ -211,6 +214,9 @@ export function createConversationsRouter(
           { isMarkedUnread: true }
         );
         await invalidateConversationForUsers(cache, String(req.params.id), [req.auth!.userId]);
+        getRealtime()?.emitToUsers([req.auth!.userId], SOCKET_EVENTS.CONVERSATION_UPDATED, {
+          conversationId: String(req.params.id),
+        });
         sendSuccess(res, { conversation });
       } catch (err) {
         next(err);
@@ -324,22 +330,33 @@ export function createConversationsRouter(
           });
           const pushRecipients = result.memberUserIds.filter((uid) => uid !== req.auth!.userId);
           if (pushNotifier && pushRecipients.length > 0) {
-            void pushNotifier.getSenderDisplayName(req.auth!.userId).then((senderName) =>
-              pushNotifier.notifyUsers(pushRecipients, {
-                title: senderName,
-                body: result.message.body?.trim() || "New message",
-                channelId: "nodus_messages",
+            const convId = String(req.params.id);
+            void Promise.all([
+              pushNotifier.getSenderDisplayName(req.auth!.userId),
+              pushNotifier.getConversationPushMeta(convId),
+            ]).then(([senderName, meta]) => {
+              const title = meta.isGroup ? (meta.title || "Group message") : senderName;
+              const rawBody = result.message.body?.trim() || "New message";
+              const body = meta.isGroup ? `${senderName}: ${rawBody}` : rawBody;
+              return pushNotifier.notifyUsers(pushRecipients, {
+                title,
+                body,
+                channelId: meta.isGroup ? "nodus_groups" : "nodus_messages",
+                conversationId: convId,
+                isGroup: meta.isGroup,
                 tag: `msg:${result.message.id}`,
-                threadId: String(req.params.id),
+                threadId: convId,
                 data: {
                   type: "message",
                   messageId: result.message.id,
                   clientMsgId: result.message.clientMsgId,
-                  conversationId: String(req.params.id),
-                  title: senderName,
+                  conversationId: convId,
+                  isGroup: meta.isGroup ? "1" : "0",
+                  senderName,
+                  title,
                 },
-              })
-            );
+              });
+            });
           }
         }
         sendSuccess(

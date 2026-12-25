@@ -234,8 +234,17 @@ export default function AppReleaseManagerPage() {
           if (xhr.status >= 200 && xhr.status < 300) {
             resolve();
           } else {
+            const raw = xhr.responseText || "Rejected";
+            if (/EntityTooLarge|maximum allowed size|Payload too large/i.test(raw) || xhr.status === 413) {
+              reject(
+                new Error(
+                  `APK (${formatBytes(selectedFile.size)}) exceeds the Supabase Storage upload size limit (50 MB on Free tier, or the bucket's configured file size limit). Upload the compressed build under 50 MB (e.g. Nodus-1.2.0.apk) or raise the limit in Supabase Storage.`
+                )
+              );
+              return;
+            }
             reject(
-              new Error(`Supabase Storage upload failed (HTTP ${xhr.status}): ${xhr.responseText || "Rejected"}`)
+              new Error(`Supabase Storage upload failed (HTTP ${xhr.status}): ${raw}`)
             );
           }
         };

@@ -1,15 +1,106 @@
 import Constants from "expo-constants";
+import { requireOptionalNativeModule } from "expo-modules-core";
 import * as Notifications from "expo-notifications";
-import { AppState, Platform } from "react-native";
+import { AppState, Linking, Platform } from "react-native";
 import { mobileApiRequest } from "./api-client";
 import { MOBILE_CONFIG } from "./config";
 import { claimMessageNotificationSlot } from "./db/sqlite";
+import {
+  formatNotificationPreview,
+  getCachedNotificationPrefs,
+  loadNotificationPrefs,
+} from "./notification-prefs";
+
+interface NativeNotifHelper {
+  setActiveConversationNative?(conversationId: string | null): Promise<boolean>;
+  claimMessageNotifiedNative?(messageId: string): Promise<boolean>;
+  dismissNativeConversationNotifications?(conversationId: string): Promise<boolean>;
+  dismissNativeCallNotification?(callId: string): Promise<boolean>;
+  openNotificationSettings?(): Promise<boolean>;
+  getPendingNativeReplies?(): Promise<string>;
+  clearPendingNativeReplies?(): Promise<boolean>;
+}
+
+let cachedNativeNotif: NativeNotifHelper | null | undefined;
+function getNativeNotif(): NativeNotifHelper | null {
+  if (Platform.OS !== "android") return null;
+  if (cachedNativeNotif === undefined) {
+    try {
+      cachedNativeNotif = requireOptionalNativeModule("NodusNearby") as NativeNotifHelper | null;
+    } catch {
+      cachedNativeNotif = null;
+    }
+  }
+  return cachedNativeNotif;
+}
 
 let activeConversationId: string | null = null;
 const inMemoryNotifiedIds = new Set<string>();
+const handledResponseKeys = new Set<string>();
 
 export function setActiveNotificationConversation(conversationId: string | null): void {
   activeConversationId = conversationId;
+  void getNativeNotif()?.setActiveConversationNative?.(conversationId)?.catch(() => {});
+}
+
+/**
+ * Prevents duplicate navigation/action handling when the same notification tap
+ * arrives via both cold-start `getLastNotificationResponseAsync()` and live listener.
+ */
+export function claimNotificationResponseKey(key: string): boolean {
+  if (!key) return true;
+  if (handledResponseKeys.has(key)) return false;
+  handledResponseKeys.add(key);
+  if (handledResponseKeys.size > 200) {
+    const first = handledResponseKeys.values().next().value;
+    if (first) handledResponseKeys.delete(first);
+  }
+  return true;
+}
+
+export interface PendingNativeReply {
+  conversationId: string;
+  body: string;
+  clientMsgId: string;
+  createdAt: string;
+}
+
+export async function consumePendingNativeReplies(): Promise<PendingNativeReply[]> {
+  const mod = getNativeNotif();
+  if (!mod?.getPendingNativeReplies) return [];
+  try {
+    const raw = await mod.getPendingNativeReplies();
+    const parsed = JSON.parse(raw) as PendingNativeReply[];
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      await mod.clearPendingNativeReplies?.();
+      return parsed.filter((r) => r.conversationId && r.body && r.clientMsgId);
+    }
+  } catch {
+    // Non-fatal
+  }
+  return [];
+}
+
+export async function openSystemNotificationSettings(): Promise<void> {
+  const mod = getNativeNotif();
+  if (mod?.openNotificationSettings) {
+    await mod.openNotificationSettings().catch(() => {});
+    return;
+  }
+  await Linking.openSettings().catch(() => {});
+}
+
+/**
+ * Keeps the OS app icon badge synchronized with the true unread count
+ * (never negative).
+ */
+export async function updateAppBadgeCount(totalUnread: number): Promise<void> {
+  const safe = Math.max(0, Math.floor(totalUnread));
+  try {
+    await Notifications.setBadgeCountAsync(safe);
+  } catch {
+    // Non-fatal on launchers that do not expose numeric badges
+  }
 }
 
 function rememberNotifiedInMemory(messageId: string): boolean {
@@ -58,9 +149,10 @@ Notifications.setNotificationHandler({
       }
     }
 
+    const prefs = getCachedNotificationPrefs();
     return {
       shouldShowAlert: true,
-      shouldPlaySound: true,
+      shouldPlaySound: prefs.soundEnabled,
       shouldSetBadge: true,
     };
   },
@@ -77,15 +169,17 @@ export async function markRemoteNotificationReceived(
   conversationId: string
 ): Promise<void> {
   rememberNotifiedInMemory(messageId);
+  void getNativeNotif()?.claimMessageNotifiedNative?.(messageId)?.catch(() => {});
   await claimMessageNotificationSlot(ownerUserId, messageId, conversationId).catch(() => {});
 }
 
 /**
- * Clears all presented notifications belonging to a conversation when the user
- * opens that conversation.
+ * Clears all presented notifications (both Expo & native Kotlin grouped alerts
+ * + summary) belonging to a conversation when the user opens or reads it.
  */
 export async function dismissConversationNotifications(conversationId: string): Promise<void> {
   try {
+    void getNativeNotif()?.dismissNativeConversationNotifications?.(conversationId)?.catch(() => {});
     const presented = await Notifications.getPresentedNotificationsAsync();
     const toDismiss = presented.filter((n) => {
       const data = n.request.content.data as { conversationId?: string; type?: string } | undefined;
@@ -104,15 +198,20 @@ export async function dismissConversationNotifications(conversationId: string): 
 let channelsReady = false;
 
 /**
- * Ensures Android notification channels and runtime notification permission are
- * configured regardless of whether remote Expo push credentials (EAS projectId)
- * are available yet.
+ * Ensures Android notification channels and interactive categories are configured.
  */
 export async function ensureNotificationChannels(): Promise<void> {
   if (Platform.OS !== "android" || channelsReady) return;
   try {
+    await loadNotificationPrefs();
     await Notifications.setNotificationChannelAsync("nodus_messages", {
       name: "Messages",
+      importance: Notifications.AndroidImportance.HIGH,
+      vibrationPattern: [0, 200, 100, 200],
+      sound: "default",
+    });
+    await Notifications.setNotificationChannelAsync("nodus_groups", {
+      name: "Group Messages",
       importance: Notifications.AndroidImportance.HIGH,
       vibrationPattern: [0, 200, 100, 200],
       sound: "default",
@@ -129,6 +228,19 @@ export async function ensureNotificationChannels(): Promise<void> {
       vibrationPattern: [0, 200, 100, 200],
       sound: "default",
     });
+    await Notifications.setNotificationCategoryAsync("nodus_message_actions", [
+      {
+        identifier: "reply_message",
+        buttonTitle: "Reply",
+        textInput: { submitButtonTitle: "Send", placeholder: "Reply..." },
+        options: { opensAppToForeground: false },
+      },
+      {
+        identifier: "mark_read",
+        buttonTitle: "Mark as Read",
+        options: { opensAppToForeground: false },
+      },
+    ]);
     await Notifications.setNotificationCategoryAsync("nodus_call_invite", [
       {
         identifier: "accept_call",
@@ -149,6 +261,7 @@ export async function ensureNotificationChannels(): Promise<void> {
 
 export async function dismissCallNotification(callId: string): Promise<void> {
   try {
+    void getNativeNotif()?.dismissNativeCallNotification?.(callId)?.catch(() => {});
     await Notifications.dismissNotificationAsync(`call:${callId}`).catch(() => {});
   } catch {
     // Non-fatal
@@ -193,6 +306,7 @@ export async function showIncomingMessageNotification(params: {
   conversationId: string;
   senderName: string;
   body: string;
+  isGroup?: boolean;
 }): Promise<void> {
   try {
     if (
@@ -203,9 +317,19 @@ export async function showIncomingMessageNotification(params: {
       return;
     }
 
+    const prefs = await loadNotificationPrefs();
+    if (params.isGroup && !prefs.groupNotificationsEnabled) {
+      return;
+    }
+
     if (params.messageId) {
       if (!rememberNotifiedInMemory(params.messageId)) {
         return;
+      }
+      const nativeMod = getNativeNotif();
+      if (nativeMod?.claimMessageNotifiedNative) {
+        const claimedNative = await nativeMod.claimMessageNotifiedNative(params.messageId).catch(() => true);
+        if (!claimedNative) return;
       }
       if (params.ownerUserId) {
         const claimed = await claimMessageNotificationSlot(
@@ -220,24 +344,27 @@ export async function showIncomingMessageNotification(params: {
     const granted = await hasNotificationPermissionQuietly();
     if (!granted) return;
 
+    const formatted = formatNotificationPreview(
+      { title: params.senderName, body: params.body },
+      prefs
+    );
+
     await Notifications.scheduleNotificationAsync({
       ...(params.messageId ? { identifier: `msg:${params.messageId}` } : {}),
       content: {
-        title: params.senderName,
-        body: params.body,
-        sound: "default",
+        title: formatted.title,
+        body: formatted.body,
+        sound: prefs.soundEnabled ? "default" : undefined,
+        categoryIdentifier: "nodus_message_actions",
         data: {
           type: "message",
           ...(params.messageId ? { messageId: params.messageId } : {}),
           conversationId: params.conversationId,
+          isGroup: params.isGroup ? "1" : "0",
           title: params.senderName,
         },
         ...(Platform.OS === "android"
-          ? {
-              channelId: "nodus_messages",
-              // Group message notifications by conversation on Android
-              ...(params.conversationId ? {} : {}),
-            }
+          ? { channelId: params.isGroup ? "nodus_groups" : "nodus_messages" }
           : { threadIdentifier: params.conversationId }),
       },
       trigger: null,

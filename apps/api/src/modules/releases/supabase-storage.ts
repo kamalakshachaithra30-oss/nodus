@@ -5,10 +5,13 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { AppEnv } from "../../config/env.js";
 import { AppError } from "../../lib/errors.js";
 
+const SUPABASE_FREE_TIER_MAX_BYTES = 50 * 1024 * 1024; // 50 MiB
+
 export interface ReleaseStorageAdapter {
   isConfigured(): boolean;
   getBucketName(): string;
-  createSignedUploadUrl(path: string): Promise<{
+  getMaxFileSizeBytes?(): Promise<number | null>;
+  createSignedUploadUrl(path: string, fileSizeBytes?: number): Promise<{
     bucket: string;
     path: string;
     signedUrl: string;
@@ -25,6 +28,7 @@ export interface ReleaseStorageAdapter {
 export class SupabaseReleaseStorage implements ReleaseStorageAdapter {
   private client: SupabaseClient | null = null;
   private bucketReady = false;
+  private bucketMaxSizeBytes: number | null = null;
 
   constructor(private readonly env: AppEnv) {}
 
@@ -54,12 +58,24 @@ export class SupabaseReleaseStorage implements ReleaseStorageAdapter {
     return this.client;
   }
 
+  private parseBucketLimit(bucket: { file_size_limit?: number | string | null } | null): number | null {
+    if (!bucket || bucket.file_size_limit == null) return null;
+    const parsed = Number(bucket.file_size_limit);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+
+  async getMaxFileSizeBytes(): Promise<number | null> {
+    await this.ensurePrivateBucket();
+    return this.bucketMaxSizeBytes;
+  }
+
   private async ensurePrivateBucket(): Promise<void> {
     if (this.bucketReady) return;
     const admin = this.getClient();
     const bucketName = this.getBucketName();
     const { data: existing, error: getErr } = await admin.storage.getBucket(bucketName);
     if (!getErr && existing) {
+      this.bucketMaxSizeBytes = this.parseBucketLimit(existing);
       this.bucketReady = true;
       return;
     }
@@ -70,12 +86,13 @@ export class SupabaseReleaseStorage implements ReleaseStorageAdapter {
         "application/octet-stream",
       ],
     };
+    const desiredLimit = Math.min(this.env.ANDROID_MAX_APK_SIZE_BYTES, SUPABASE_FREE_TIER_MAX_BYTES);
     let { error: createErr } = await admin.storage.createBucket(bucketName, {
       ...baseOpts,
-      fileSizeLimit: this.env.ANDROID_MAX_APK_SIZE_BYTES,
+      fileSizeLimit: desiredLimit,
     });
-    // Supabase Free tier rejects bucket fileSizeLimit > 50 MB ("maximum allowed size").
-    // Fall back to omitting fileSizeLimit so Supabase applies the project's max limit.
+    // Supabase Free tier rejects bucket fileSizeLimit above the project's max limit
+    // ("The object exceeded the maximum allowed size"). Fall back to omitting fileSizeLimit.
     if (createErr && /maximum allowed size|file size limit/i.test(createErr.message)) {
       const retry = await admin.storage.createBucket(bucketName, baseOpts);
       createErr = retry.error;
@@ -87,11 +104,26 @@ export class SupabaseReleaseStorage implements ReleaseStorageAdapter {
         `Could not initialize private Supabase bucket "${bucketName}": ${createErr.message}`
       );
     }
+    const { data: refreshed } = await admin.storage.getBucket(bucketName);
+    this.bucketMaxSizeBytes = this.parseBucketLimit(refreshed ?? null);
     this.bucketReady = true;
   }
 
-  async createSignedUploadUrl(path: string) {
+  async createSignedUploadUrl(path: string, fileSizeBytes?: number) {
     await this.ensurePrivateBucket();
+    if (
+      typeof fileSizeBytes === "number" &&
+      this.bucketMaxSizeBytes !== null &&
+      fileSizeBytes > this.bucketMaxSizeBytes
+    ) {
+      const fileMb = (fileSizeBytes / (1024 * 1024)).toFixed(2);
+      const limitMb = (this.bucketMaxSizeBytes / (1024 * 1024)).toFixed(0);
+      throw new AppError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        `APK (${fileMb} MB) exceeds the Supabase bucket "${this.getBucketName()}" size limit (${limitMb} MB). Compress the APK below ${limitMb} MB or increase the bucket/plan limit in Supabase Storage.`
+      );
+    }
     const admin = this.getClient();
     const bucket = this.getBucketName();
     // `upsert: false` guarantees published/existing release binaries can NEVER be overwritten

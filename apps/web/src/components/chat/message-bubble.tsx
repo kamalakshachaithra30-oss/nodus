@@ -157,24 +157,37 @@ function computePopoverCoords(
 ): PopoverCoords {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const maxHeight = Math.max(160, vh - VIEWPORT_PAD * 2);
-  const effectiveHeight = Math.min(popoverHeight, maxHeight);
+  const safeTop = Math.max(VIEWPORT_PAD, bounds.top);
+  const safeBottom = Math.min(vh - VIEWPORT_PAD, bounds.bottom);
+  const paneHeight = Math.max(120, safeBottom - safeTop);
 
-  // First check space inside the message list container so the menu stays clear of the header/composer
-  const spaceAboveInPane = triggerRect.top - bounds.top - POPOVER_GAP;
-  const spaceBelowInPane = bounds.bottom - triggerRect.bottom - POPOVER_GAP;
+  // Measure space strictly inside the scrollable message pane so the menu
+  // never overlaps or slips behind the conversation header or composer.
+  const spaceAboveInPane = Math.max(0, triggerRect.top - safeTop - POPOVER_GAP);
+  const spaceBelowInPane = Math.max(0, safeBottom - triggerRect.bottom - POPOVER_GAP);
 
-  let top: number;
-  if (spaceAboveInPane >= effectiveHeight) {
-    top = triggerRect.top - POPOVER_GAP - effectiveHeight;
-  } else if (spaceBelowInPane >= effectiveHeight || spaceBelowInPane >= spaceAboveInPane) {
-    top = triggerRect.bottom + POPOVER_GAP;
+  let openBelow: boolean;
+  if (spaceBelowInPane >= popoverHeight) {
+    openBelow = true;
+  } else if (spaceAboveInPane >= popoverHeight) {
+    openBelow = false;
   } else {
-    top = triggerRect.top - POPOVER_GAP - effectiveHeight;
+    openBelow = spaceBelowInPane >= spaceAboveInPane;
   }
 
-  // Always clamp inside the viewport so nothing can ever clip off-screen
-  top = Math.min(Math.max(VIEWPORT_PAD, top), vh - effectiveHeight - VIEWPORT_PAD);
+  const sideSpace = openBelow ? spaceBelowInPane : spaceAboveInPane;
+  const maxHeight = Math.min(
+    paneHeight,
+    Math.max(sideSpace >= 120 ? sideSpace : paneHeight, 120)
+  );
+  const effectiveHeight = Math.min(popoverHeight, maxHeight);
+
+  let top = openBelow
+    ? triggerRect.bottom + POPOVER_GAP
+    : triggerRect.top - POPOVER_GAP - effectiveHeight;
+
+  // Strictly clamp within the visible message pane (and viewport fallback)
+  top = Math.min(Math.max(safeTop, top), Math.max(safeTop, safeBottom - effectiveHeight));
 
   const preferredLeft = alignEnd
     ? triggerRect.right - popoverWidth
@@ -396,7 +409,7 @@ export function MessageBubble({
             createPortal(
               <div
                 ref={reactPopoverRef}
-                className="fixed z-[80]"
+                className="fixed z-[999]"
                 style={
                   reactCoords
                     ? { top: reactCoords.top, left: reactCoords.left }
@@ -420,7 +433,8 @@ export function MessageBubble({
             createPortal(
               <div
                 ref={menuPopoverRef}
-                className="glass-panel-strong fixed z-[80] w-44 overflow-y-auto rounded-xl p-1.5 text-xs shadow-xl"
+                role="menu"
+                className="glass-panel-strong fixed z-[999] w-44 overflow-y-auto rounded-xl p-1.5 text-xs shadow-xl"
                 style={
                   menuCoords
                     ? {

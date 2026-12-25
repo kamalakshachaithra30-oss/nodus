@@ -48,7 +48,7 @@ services:
       - key: ANDROID_EXPECTED_CERT_SHA256
         sync: false
       - key: ANDROID_MAX_APK_SIZE_BYTES
-        value: "262144000"
+        value: "52428800"
       # Optional Upstash Redis TLS URI (rediss://...) for DB read caching, rate limits & presence
       - key: REDIS_URL
         sync: false

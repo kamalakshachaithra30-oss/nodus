@@ -101,3 +101,119 @@ export async function pruneExpiredMeshBundles(
   );
   return res.changes;
 }
+
+export interface DetailedMeshDiagnostics extends LocalMeshQueueStats {
+  expiredRelayCount: number;
+  earliestExpiryMs: number | null;
+  quotaBytes: number;
+}
+
+export async function getDetailedMeshDiagnostics(
+  ownerUserId: string,
+  quotaBytes = 50 * 1024 * 1024,
+  nowMs = Date.now()
+): Promise<DetailedMeshDiagnostics> {
+  const db = await getMobileDb();
+  const base = await getLocalMeshQueueStats(ownerUserId);
+  const extra = await db.getFirstAsync<{
+    expired_cnt: number | null;
+    min_exp: number | null;
+  }>(
+    `SELECT
+       SUM(CASE WHEN is_own_outgoing = 0 AND expires_at_ms <= ? THEN 1 ELSE 0 END) AS expired_cnt,
+       MIN(CASE WHEN expires_at_ms > ? THEN expires_at_ms ELSE NULL END) AS min_exp
+     FROM mesh_bundles
+     WHERE owner_user_id = ?`,
+    [nowMs, nowMs, ownerUserId]
+  );
+  return {
+    ...base,
+    expiredRelayCount: extra?.expired_cnt ?? 0,
+    earliestExpiryMs: extra?.min_exp ?? null,
+    quotaBytes,
+  };
+}
+
+/**
+ * Returns non-expired bundles eligible for forwarding, ordered by priority
+ * (`critical` -> `high` -> `normal` -> `low`) and oldest-first within priority.
+ */
+export async function listRelayableMeshBundles(
+  ownerUserId: string,
+  limit = 25,
+  nowMs = Date.now()
+): Promise<LocalMeshBundleRow[]> {
+  const db = await getMobileDb();
+  const rows = await db.getAllAsync<{
+    owner_user_id: string;
+    bundle_id: string;
+    original_message_id: string;
+    conversation_id: string;
+    is_own_outgoing: number;
+    priority: LocalMeshBundleRow["priority"];
+    hop_count: number;
+    max_hops: number;
+    remaining_copies: number;
+    payload_bytes: number;
+    bundle_json: string;
+    expires_at_ms: number;
+    created_at_ms: number;
+  }>(
+    `SELECT * FROM mesh_bundles
+     WHERE owner_user_id = ?
+       AND expires_at_ms > ?
+       AND hop_count < max_hops
+       AND remaining_copies > 0
+     ORDER BY CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
+              created_at_ms ASC
+     LIMIT ?`,
+    [ownerUserId, nowMs, limit]
+  );
+  return rows.map((r) => ({
+    ownerUserId: r.owner_user_id,
+    bundleId: r.bundle_id,
+    originalMessageId: r.original_message_id,
+    conversationId: r.conversation_id,
+    isOwnOutgoing: r.is_own_outgoing === 1,
+    priority: r.priority,
+    hopCount: r.hop_count,
+    maxHops: r.max_hops,
+    remainingCopies: r.remaining_copies,
+    payloadBytes: r.payload_bytes,
+    bundleJson: r.bundle_json,
+    expiresAtMs: r.expires_at_ms,
+    createdAtMs: r.created_at_ms,
+  }));
+}
+
+/**
+ * Evicts oldest third-party relay bundles when storage exceeds `maxBytes`.
+ * NEVER removes the user's own unsent outgoing bundles.
+ */
+export async function enforceMeshStorageQuota(
+  ownerUserId: string,
+  maxBytes = 50 * 1024 * 1024
+): Promise<number> {
+  const db = await getMobileDb();
+  let stats = await getLocalMeshQueueStats(ownerUserId);
+  if (stats.totalBytes <= maxBytes) return 0;
+
+  let evicted = 0;
+  const candidates = await db.getAllAsync<{ bundle_id: string; payload_bytes: number }>(
+    `SELECT bundle_id, payload_bytes FROM mesh_bundles
+     WHERE owner_user_id = ? AND is_own_outgoing = 0
+     ORDER BY created_at_ms ASC`,
+    [ownerUserId]
+  );
+  let remaining = stats.totalBytes;
+  for (const c of candidates) {
+    if (remaining <= maxBytes) break;
+    await db.runAsync(
+      `DELETE FROM mesh_bundles WHERE owner_user_id = ? AND bundle_id = ?`,
+      [ownerUserId, c.bundle_id]
+    );
+    remaining -= c.payload_bytes;
+    evicted += 1;
+  }
+  return evicted;
+}

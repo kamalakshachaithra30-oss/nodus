@@ -32,7 +32,7 @@ const EnvSchema = z.object({
     .int()
     .positive()
     .max(500 * 1024 * 1024)
-    .default(250 * 1024 * 1024),
+    .default(50 * 1024 * 1024),
   // Phase 4 / Phase 8: Configurable STUN/TURN
   // Supports:
   //  - STUN_URLS (comma-separated, e.g. stun:stun.l.google.com:19302)

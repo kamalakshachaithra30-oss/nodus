@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import {
   AlertCircle,
@@ -30,7 +30,16 @@ import {
   downloadVerifyAndInstallApk,
   getInstalledAndroidVersion,
 } from "@/lib/app-updater";
-import { sendTestLocalNotification } from "@/lib/notifications";
+import {
+  DEFAULT_NOTIFICATION_PREFS,
+  loadNotificationPrefs,
+  saveNotificationPrefs,
+  type NotificationPrivacyPrefs,
+} from "@/lib/notification-prefs";
+import {
+  openSystemNotificationSettings,
+  sendTestLocalNotification,
+} from "@/lib/notifications";
 import type { MobileStorageStats } from "@/lib/db/sqlite";
 import { ACCENT_PALETTES } from "@/lib/theme";
 
@@ -55,7 +64,20 @@ export default function SettingsTabScreen() {
   const [updateStage, setUpdateStage] = useState<string | null>(null);
   const [updatePct, setUpdatePct] = useState(0);
   const [updateInfo, setUpdateInfo] = useState<AndroidUpdateCheckResponse | null>(null);
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPrivacyPrefs>(DEFAULT_NOTIFICATION_PREFS);
   const installedVer = getInstalledAndroidVersion();
+
+  useEffect(() => {
+    void loadNotificationPrefs().then(setNotifPrefs);
+  }, []);
+
+  const toggleNotifPref = useCallback(
+    (key: keyof NotificationPrivacyPrefs, value: boolean) => {
+      setNotifPrefs((prev) => ({ ...prev, [key]: value }));
+      void saveNotificationPrefs({ [key]: value }).then(setNotifPrefs);
+    },
+    []
+  );
 
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
@@ -289,6 +311,92 @@ export default function SettingsTabScreen() {
         </GlassCard>
 
         <GlassCard>
+          <Text style={[styles.section, { color: tokens.textPrimary }]}>Notification Privacy</Text>
+          <View style={styles.toggleRow}>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Show message previews</Text>
+              <Text style={[styles.sub, { color: tokens.textMuted }]}>
+                Display message text in notifications
+              </Text>
+            </View>
+            <Switch
+              value={notifPrefs.showPreviews}
+              onValueChange={(v) => toggleNotifPref("showPreviews", v)}
+              trackColor={{ false: tokens.glassBorder, true: tokens.accent.main }}
+            />
+          </View>
+          <View style={styles.toggleRow}>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Sender name only</Text>
+              <Text style={[styles.sub, { color: tokens.textMuted }]}>
+                Always show &quot;New message&quot; instead of text
+              </Text>
+            </View>
+            <Switch
+              value={notifPrefs.senderNameOnly}
+              onValueChange={(v) => toggleNotifPref("senderNameOnly", v)}
+              trackColor={{ false: tokens.glassBorder, true: tokens.accent.main }}
+            />
+          </View>
+          <View style={styles.toggleRow}>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Hide content on lock screen</Text>
+              <Text style={[styles.sub, { color: tokens.textMuted }]}>
+                Redacts sensitive text while device is locked
+              </Text>
+            </View>
+            <Switch
+              value={notifPrefs.hideLockScreenContent}
+              onValueChange={(v) => toggleNotifPref("hideLockScreenContent", v)}
+              trackColor={{ false: tokens.glassBorder, true: tokens.accent.main }}
+            />
+          </View>
+          <View style={styles.toggleRow}>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Group notifications</Text>
+              <Text style={[styles.sub, { color: tokens.textMuted }]}>
+                Alerts for group and channel conversations
+              </Text>
+            </View>
+            <Switch
+              value={notifPrefs.groupNotificationsEnabled}
+              onValueChange={(v) => toggleNotifPref("groupNotificationsEnabled", v)}
+              trackColor={{ false: tokens.glassBorder, true: tokens.accent.main }}
+            />
+          </View>
+          <View style={styles.toggleRow}>
+            <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Notification sound</Text>
+            <Switch
+              value={notifPrefs.soundEnabled}
+              onValueChange={(v) => toggleNotifPref("soundEnabled", v)}
+              trackColor={{ false: tokens.glassBorder, true: tokens.accent.main }}
+            />
+          </View>
+          <View style={styles.toggleRow}>
+            <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Vibration</Text>
+            <Switch
+              value={notifPrefs.vibrationEnabled}
+              onValueChange={(v) => toggleNotifPref("vibrationEnabled", v)}
+              trackColor={{ false: tokens.glassBorder, true: tokens.accent.main }}
+            />
+          </View>
+          <Pressable
+            onPress={() => void openSystemNotificationSettings()}
+            style={[styles.row, { marginTop: 8 }]}
+          >
+            <Bell size={18} color={tokens.accent.main} />
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>
+                Android Channel &amp; System Settings
+              </Text>
+              <Text style={[styles.sub, { color: tokens.textMuted }]}>
+                Android manages channel sound, importance &amp; runtime permission directly
+              </Text>
+            </View>
+          </Pressable>
+        </GlassCard>
+
+        <GlassCard>
           <Pressable
             onPress={() => router.push("/groups")}
             style={[styles.row, { marginBottom: 14 }]}
@@ -372,6 +480,7 @@ const styles = StyleSheet.create({
   title: { fontSize: 28, fontWeight: "800" },
   section: { fontSize: 15, fontWeight: "700", marginBottom: 10 },
   row: { flexDirection: "row", alignItems: "center", gap: 12 },
+  toggleRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 6 },
   rowTitle: { fontSize: 15, fontWeight: "600" },
   sub: { fontSize: 12, marginTop: 2 },
   statsBox: { flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 8 },

@@ -323,11 +323,19 @@ export function attachSocketServer(deps: {
             });
             const pushRecipients = result.memberUserIds.filter((uid) => uid !== userId);
             if (pushNotifier && pushRecipients.length > 0) {
-              void pushNotifier.getSenderDisplayName(userId).then((senderName) =>
-                pushNotifier.notifyUsers(pushRecipients, {
-                  title: senderName,
-                  body: result.message.body?.trim() || "New message",
-                  channelId: "nodus_messages",
+              void Promise.all([
+                pushNotifier.getSenderDisplayName(userId),
+                pushNotifier.getConversationPushMeta(conversationId),
+              ]).then(([senderName, meta]) => {
+                const title = meta.isGroup ? (meta.title || "Group message") : senderName;
+                const rawBody = result.message.body?.trim() || "New message";
+                const body = meta.isGroup ? `${senderName}: ${rawBody}` : rawBody;
+                return pushNotifier.notifyUsers(pushRecipients, {
+                  title,
+                  body,
+                  channelId: meta.isGroup ? "nodus_groups" : "nodus_messages",
+                  conversationId,
+                  isGroup: meta.isGroup,
                   tag: `msg:${result.message.id}`,
                   threadId: conversationId,
                   data: {
@@ -335,10 +343,12 @@ export function attachSocketServer(deps: {
                     messageId: result.message.id,
                     clientMsgId: result.message.clientMsgId,
                     conversationId,
-                    title: senderName,
+                    isGroup: meta.isGroup ? "1" : "0",
+                    senderName,
+                    title,
                   },
-                })
-              );
+                });
+              });
             }
           }
 

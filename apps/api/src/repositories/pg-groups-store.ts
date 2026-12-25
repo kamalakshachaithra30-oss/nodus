@@ -311,7 +311,7 @@ export class PostgresGroupsStore implements GroupsStore {
     restrictionReason?: string
   ): Promise<GroupMemberRecord> {
     const perm: GroupPermission = role === "restricted" ? "restrict_members" : "manage_roles";
-    const { conversationId } = await this.requirePerm(groupId, actorUserId, perm);
+    const { conversationId, role: actorRole } = await this.requirePerm(groupId, actorUserId, perm);
     if (actorUserId === targetUserId) {
       throw new AppError(403, "FORBIDDEN", "You cannot modify your own role.");
     }
@@ -320,8 +320,15 @@ export class PostgresGroupsStore implements GroupsStore {
       [conversationId, targetUserId]
     );
     if (!targetRes.rows[0]) throw new AppError(404, "NOT_FOUND", "Member not found.");
-    if (targetRes.rows[0].role === "owner") {
+    const targetRole = String(targetRes.rows[0].role);
+    if (targetRole === "owner") {
       throw new AppError(403, "FORBIDDEN", "Cannot demote the group owner.");
+    }
+    if (
+      (targetRole === "admin" && actorRole !== "owner") ||
+      (targetRole === "moderator" && actorRole === "moderator")
+    ) {
+      throw new AppError(403, "FORBIDDEN", "Insufficient role to modify this member.");
     }
     await this.getPool().query(
       `UPDATE public.conversation_members SET role = $3 WHERE conversation_id = $1 AND user_id = $2`,
@@ -783,14 +790,22 @@ export class PostgresGroupsStore implements GroupsStore {
     if (poll.closes_at && new Date(String(poll.closes_at)).getTime() <= Date.now()) {
       throw new AppError(400, "VALIDATION_ERROR", "This poll has closed.");
     }
-    if (!poll.allow_multiple && optionIds.length > 1) {
+    const uniqueOptionIds = [...new Set(optionIds)];
+    if (!poll.allow_multiple && uniqueOptionIds.length > 1) {
       throw new AppError(400, "VALIDATION_ERROR", "Single-choice poll allows only one option.");
+    }
+    const validOptsRes = await this.getPool().query(
+      `SELECT id FROM public.poll_options WHERE poll_id = $1 AND id = ANY($2::uuid[])`,
+      [pollId, uniqueOptionIds]
+    );
+    if (validOptsRes.rows.length !== uniqueOptionIds.length) {
+      throw new AppError(400, "VALIDATION_ERROR", "One or more poll options do not belong to this poll.");
     }
     const client = await this.getPool().connect();
     try {
       await client.query("BEGIN");
       await client.query(`DELETE FROM public.poll_votes WHERE poll_id = $1 AND user_id = $2`, [pollId, userId]);
-      for (const optId of optionIds) {
+      for (const optId of uniqueOptionIds) {
         await client.query(
           `INSERT INTO public.poll_votes (poll_id, option_id, user_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
           [pollId, optId, userId]

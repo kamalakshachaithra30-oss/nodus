@@ -148,23 +148,68 @@ export function createProfilesRouter(
         });
         const { data, error } = await admin.storage
           .from(env.STORAGE_AVATAR_BUCKET)
-          .createSignedUploadUrl(path);
+          .createSignedUploadUrl(path, { upsert: false });
 
         if (error || !data) {
           throw new AppError(500, "INTERNAL_ERROR", "Failed to create upload URL.");
         }
+
+        const { data: pub } = admin.storage
+          .from(env.STORAGE_AVATAR_BUCKET)
+          .getPublicUrl(data.path);
 
         sendSuccess(res, {
           bucket: env.STORAGE_AVATAR_BUCKET,
           path: data.path,
           signedUrl: data.signedUrl,
           token: data.token,
+          publicUrl: pub?.publicUrl ?? null,
         });
       } catch (err) {
         next(err);
       }
     }
   );
+
+  router.delete("/me/avatar", authenticate, async (req, res, next) => {
+    try {
+      const previous = await store.getProfileById(req.auth!.userId);
+      const profile = await store.updateProfile(req.auth!.userId, { avatarUrl: null });
+      await invalidateProfileCache(cache, req.auth!.userId, [
+        previous?.username,
+        profile.username,
+      ]);
+
+      // Best-effort cleanup of old avatar object scoped strictly to the caller's userId prefix
+      if (
+        previous?.avatarUrl &&
+        env.SUPABASE_URL &&
+        env.SUPABASE_SERVICE_ROLE_KEY &&
+        previous.avatarUrl.includes(`/${req.auth!.userId}/`)
+      ) {
+        const marker = `/${env.STORAGE_AVATAR_BUCKET}/`;
+        const idx = previous.avatarUrl.indexOf(marker);
+        if (idx >= 0) {
+          const objectPath = decodeURIComponent(
+            previous.avatarUrl.slice(idx + marker.length).split("?")[0] ?? ""
+          );
+          if (objectPath.startsWith(`${req.auth!.userId}/`)) {
+            const admin = createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
+              auth: { persistSession: false },
+            });
+            await admin.storage
+              .from(env.STORAGE_AVATAR_BUCKET)
+              .remove([objectPath])
+              .catch(() => {});
+          }
+        }
+      }
+
+      sendSuccess(res, { profile: { ...profile, email: req.auth!.email } });
+    } catch (err) {
+      next(err);
+    }
+  });
 
   router.get("/:idOrUsername", authenticate, async (req, res, next) => {
     try {

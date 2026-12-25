@@ -54,6 +54,24 @@ export function createGroupsRouter(
 ) {
   const router = Router();
 
+  const emitToGroup = async (
+    groupId: string,
+    actorUserId: string,
+    event: string,
+    payload: Record<string, unknown>,
+    extraUserIds: string[] = []
+  ) => {
+    const hub = getRealtime();
+    if (!hub) return;
+    try {
+      const members = await groupsStore.listGroupMembers(groupId, actorUserId);
+      const ids = [...new Set([...members.map((m) => m.userId), ...extraUserIds])];
+      if (ids.length > 0) hub.emitToUsers(ids, event, payload);
+    } catch {
+      // Non-fatal real-time fan-out failure
+    }
+  };
+
   router.get("/", authenticate, async (req, res, next) => {
     try {
       const groups = await cache.getOrSet(
@@ -93,6 +111,10 @@ export function createGroupsRouter(
         memberUserIds: [req.auth!.userId],
         includeMembers: true,
       });
+      void emitToGroup(group.id, req.auth!.userId, GROUP_SOCKET_EVENTS.MEMBER_JOINED, {
+        groupId: group.id,
+        userId: req.auth!.userId,
+      });
       sendSuccess(res, { group });
     } catch (err) {
       next(err);
@@ -103,6 +125,10 @@ export function createGroupsRouter(
     try {
       const poll = await groupsStore.votePoll(String(req.params.pollId), req.auth!.userId, req.body.optionIds);
       await invalidateGroupCache(cache, poll.groupId, { includePolls: true });
+      void emitToGroup(poll.groupId, req.auth!.userId, GROUP_SOCKET_EVENTS.POLL_VOTE_CAST, {
+        groupId: poll.groupId,
+        pollId: poll.id,
+      });
       sendSuccess(res, { poll });
     } catch (err) {
       next(err);
@@ -113,6 +139,10 @@ export function createGroupsRouter(
     try {
       const event = await groupsStore.rsvpEvent(String(req.params.eventId), req.auth!.userId, req.body.status);
       await invalidateGroupCache(cache, event.groupId, { includeEvents: true });
+      void emitToGroup(event.groupId, req.auth!.userId, GROUP_SOCKET_EVENTS.EVENT_UPDATED, {
+        groupId: event.groupId,
+        eventId: event.id,
+      });
       sendSuccess(res, { event });
     } catch (err) {
       next(err);
@@ -139,6 +169,7 @@ export function createGroupsRouter(
       const groupId = String(req.params.id);
       const group = await groupsStore.updateGroup(groupId, req.auth!.userId, req.body);
       await invalidateGroupCache(cache, groupId, { invalidateAllGroupLists: true });
+      void emitToGroup(groupId, req.auth!.userId, GROUP_SOCKET_EVENTS.GROUP_UPDATED, { group });
       sendSuccess(res, { group });
     } catch (err) {
       next(err);
@@ -190,6 +221,11 @@ export function createGroupsRouter(
         memberUserIds: [String(req.params.userId)],
         includeMembers: true,
       });
+      void emitToGroup(groupId, req.auth!.userId, GROUP_SOCKET_EVENTS.MEMBER_ROLE_UPDATED, {
+        groupId,
+        userId: String(req.params.userId),
+        role: req.body.role,
+      });
       sendSuccess(res, { member });
     } catch (err) {
       next(err);
@@ -204,6 +240,13 @@ export function createGroupsRouter(
         memberUserIds: [String(req.params.userId)],
         includeMembers: true,
       });
+      void emitToGroup(
+        groupId,
+        req.auth!.userId,
+        GROUP_SOCKET_EVENTS.MEMBER_REMOVED,
+        { groupId, userId: String(req.params.userId) },
+        [String(req.params.userId)]
+      );
       sendSuccess(res, { removed: true });
     } catch (err) {
       next(err);
@@ -231,6 +274,11 @@ export function createGroupsRouter(
       await invalidateGroupCache(cache, groupId, {
         memberUserIds: [req.auth!.userId, req.body.newOwnerUserId],
         includeMembers: true,
+      });
+      void emitToGroup(groupId, req.auth!.userId, GROUP_SOCKET_EVENTS.MEMBER_ROLE_UPDATED, {
+        groupId,
+        userId: req.body.newOwnerUserId,
+        role: "owner",
       });
       sendSuccess(res, { transferred: true });
     } catch (err) {
@@ -356,6 +404,7 @@ export function createGroupsRouter(
       const groupId = String(req.params.id);
       const poll = await groupsStore.createPoll(groupId, req.auth!.userId, req.body);
       await invalidateGroupCache(cache, groupId, { includePolls: true });
+      void emitToGroup(groupId, req.auth!.userId, GROUP_SOCKET_EVENTS.POLL_CREATED, { groupId, poll });
       sendSuccess(res, { poll }, 201);
     } catch (err) {
       next(err);
@@ -381,6 +430,7 @@ export function createGroupsRouter(
       const groupId = String(req.params.id);
       const event = await groupsStore.createEvent(groupId, req.auth!.userId, req.body);
       await invalidateGroupCache(cache, groupId, { includeEvents: true });
+      void emitToGroup(groupId, req.auth!.userId, GROUP_SOCKET_EVENTS.EVENT_CREATED, { groupId, event });
       sendSuccess(res, { event }, 201);
     } catch (err) {
       next(err);

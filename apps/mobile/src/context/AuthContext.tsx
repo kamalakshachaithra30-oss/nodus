@@ -4,6 +4,7 @@ import type { DeviceRecord, Profile, UserSettings } from "@nodus/shared-types";
 import { mobileApiRequest } from "@/lib/api-client";
 import { clearNativeAuthSession, syncNativeAuthSession } from "@/lib/call-audio";
 import { MOBILE_CONFIG, isSupabaseMobileConfigured } from "@/lib/config";
+import { wipeUserAttachments } from "@/lib/attachment-security";
 import { clearUserScope } from "@/lib/db/sqlite";
 import {
   detectMobileDeviceName,
@@ -134,6 +135,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       if (wipeLocal && session?.user?.id) {
         await clearUserScope(session.user.id);
+        await wipeUserAttachments(session.user.id);
       }
       await supabase?.auth.signOut();
     },

@@ -375,6 +375,72 @@ class NodusNearbyModule : Module() {
       true
     }
 
+    // Phase 5: Native notification privacy prefs, cross-runtime dedup, grouped cleanup & offline reply queue
+    AsyncFunction("syncNotificationPrefs") {
+      showPreviews: Boolean,
+      senderNameOnly: Boolean,
+      hideLockScreenContent: Boolean,
+      soundEnabled: Boolean,
+      vibrationEnabled: Boolean,
+      groupNotificationsEnabled: Boolean ->
+      NodusNativePrefs.saveNotificationPrefs(
+        context,
+        showPreviews,
+        senderNameOnly,
+        hideLockScreenContent,
+        soundEnabled,
+        vibrationEnabled,
+        groupNotificationsEnabled
+      )
+      true
+    }
+
+    AsyncFunction("setActiveConversationNative") { conversationId: String? ->
+      NodusNativePrefs.setActiveConversationId(context, conversationId)
+      true
+    }
+
+    AsyncFunction("claimMessageNotifiedNative") { messageId: String ->
+      NodusNativePrefs.claimMessageNotificationId(context, messageId)
+    }
+
+    AsyncFunction("dismissNativeConversationNotifications") { conversationId: String ->
+      NodusMessageActionReceiver.dismissConversationNotifications(context, conversationId)
+      true
+    }
+
+    AsyncFunction("dismissNativeCallNotification") { callId: String ->
+      NodusCallAudio.stopRingtone()
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+      nm.cancel(NodusCallActionReceiver.callNotificationId(callId))
+      true
+    }
+
+    AsyncFunction("openNotificationSettings") {
+      val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+          putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+      } else {
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+          data = Uri.fromParts("package", context.packageName, null)
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+      }
+      context.startActivity(intent)
+      true
+    }
+
+    AsyncFunction("getPendingNativeReplies") {
+      NodusNativePrefs.getPendingRepliesJson(context)
+    }
+
+    AsyncFunction("clearPendingNativeReplies") {
+      NodusNativePrefs.clearPendingReplies(context)
+      true
+    }
+
     AsyncFunction("getOrCreateIdentityKey") {
       val info = NodusKeystore.getOrCreateIdentityKey(context.packageManager)
       mapOf(
@@ -386,6 +452,15 @@ class NodusNearbyModule : Module() {
 
     AsyncFunction("signChallenge") { challengeBase64: String ->
       NodusKeystore.signChallenge(challengeBase64)
+    }
+
+    // Phase 7: Hardware/TEE-backed Android Keystore AES-256-GCM encryption
+    AsyncFunction("encryptSensitiveText") { plaintext: String ->
+      NodusKeystore.encryptSensitive(context.packageManager, plaintext)
+    }
+
+    AsyncFunction("decryptSensitiveText") { payload: String ->
+      NodusKeystore.decryptSensitive(context.packageManager, payload)
     }
   }
 

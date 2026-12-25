@@ -94,6 +94,7 @@ export default function ChatDetailScreen() {
     forwardMessage,
     deleteRemoteMessage,
     updateConversationPrefs,
+    refreshDrafts,
     emitTyping,
     markConversationRead,
     joinConversation,
@@ -466,7 +467,9 @@ export default function ChatDetailScreen() {
     setText("");
     setReplyTo(null);
     setEmojiOpen(false);
-    if (user) void saveDraft(user.id, id, "");
+    if (user) {
+      void saveDraft(user.id, id, "").then(() => refreshDrafts());
+    }
     try {
       const created = await sendMessage(id, trimmed, activeReplyId);
       mergeMessage(created);

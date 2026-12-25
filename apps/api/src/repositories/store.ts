@@ -39,7 +39,7 @@ export interface NodusStore {
   getProfileById(userId: string): Promise<Profile | null>;
   getPublicProfile(idOrUsername: string): Promise<PublicProfile | null>;
   isUsernameAvailable(username: string, excludeUserId?: string): Promise<boolean>;
-  updateProfile(userId: string, patch: UpdateProfileInput): Promise<Profile>;
+  updateProfile(userId: string, patch: UpdateProfileInput & { avatarUrl?: string | null }): Promise<Profile>;
 
   getSettings(userId: string): Promise<UserSettings>;
   updateSettings(userId: string, patch: UpdateSettingsInput): Promise<UserSettings>;

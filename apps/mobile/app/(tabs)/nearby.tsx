@@ -183,7 +183,22 @@ export default function NearbyTabScreen() {
                   <Text style={[styles.peerName, { color: tokens.textPrimary }]}>{d.peerDeviceName}</Text>
                   <Text style={[styles.note, { color: tokens.textMuted }]}>{d.peerPlatform} · {d.safetyFingerprint}</Text>
                 </View>
-                <Pressable onPress={() => void revokePairedDevice(d.id)}>
+                <Pressable
+                  onPress={() =>
+                    Alert.alert(
+                      "Revoke paired device?",
+                      `Remove trust for "${d.peerDeviceName}"? It will no longer be treated as a verified nearby peer.`,
+                      [
+                        { text: "Cancel", style: "cancel" },
+                        {
+                          text: "Revoke",
+                          style: "destructive",
+                          onPress: () => void revokePairedDevice(d.id),
+                        },
+                      ]
+                    )
+                  }
+                >
                   <Trash2 size={16} color={tokens.danger} />
                 </Pressable>
               </View>

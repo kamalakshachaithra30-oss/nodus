@@ -24,18 +24,25 @@ import {
   clearDisposableCache,
   deleteLocalMessage,
   enqueueOutboxMessage,
+  enqueuePendingConvPrefs,
   enqueuePendingDeliveryAck,
   getFailedOutboxCount,
   getLocalMessageById,
   getMobileStorageStats,
   getPendingOutboxCount,
+  loadAllDrafts,
   loadConversations,
+  loadFavoriteConversationIds,
   loadMessages,
   loadOlderMessages,
+  loadPendingConvPrefs,
   markMessageDeletedForEveryoneLocal,
+  patchConversationLocal,
   removeOutboxItem,
+  removePendingConvPrefs,
   retryAllFailedOutbox,
   retryOutboxItem,
+  setFavoriteConversationLocal,
   updateConversationPeerPresence,
   updateMessageReactionsLocal,
   updateMessageStatus,
@@ -44,12 +51,15 @@ import {
   upsertMessagesBatch,
   type MobileStorageStats,
 } from "@/lib/db/sqlite";
+import { sortAndDedupeConversations } from "@/lib/inbox-helpers";
 import { subscribeNearbyBus } from "@/lib/local-bus";
 import {
+  consumePendingNativeReplies,
   dismissConversationNotifications,
   markRemoteNotificationReceived,
   setActiveNotificationConversation,
   showIncomingMessageNotification,
+  updateAppBadgeCount,
 } from "@/lib/notifications";
 import {
   flushMobileOutbox,
@@ -74,6 +84,8 @@ type ConversationListener = (event: ConversationEvent) => void;
 
 interface ChatContextValue {
   conversations: ConversationSummary[];
+  draftsByConversation: Record<string, string>;
+  favoriteConversationIds: string[];
   typingByConversation: Record<string, boolean>;
   socket: Socket | null;
   socketConnected: boolean;
@@ -98,6 +110,9 @@ interface ChatContextValue {
   retryAllFailed: () => Promise<void>;
   removeLocalMessage: (clientMsgId: string) => Promise<void>;
   markConversationRead: (conversationId: string, lastReadMessageId?: string) => void;
+  markConversationUnread: (conversationId: string) => Promise<void>;
+  toggleFavoriteConversation: (conversationId: string) => Promise<void>;
+  refreshDrafts: () => Promise<void>;
   joinConversation: (conversationId: string) => void;
   leaveConversation: (conversationId: string) => void;
   emitTyping: (conversationId: string, isTyping: boolean) => void;
@@ -110,7 +125,12 @@ interface ChatContextValue {
   deleteRemoteMessage: (conversationId: string, messageId: string, scope: "me" | "everyone") => Promise<void>;
   updateConversationPrefs: (
     conversationId: string,
-    patch: { isPinned?: boolean; isArchived?: boolean; mutedUntil?: string | null }
+    patch: {
+      isPinned?: boolean;
+      isArchived?: boolean;
+      isMarkedUnread?: boolean;
+      mutedUntil?: string | null;
+    }
   ) => Promise<void>;
   syncNow: () => Promise<void>;
   getStorageStats: () => Promise<MobileStorageStats | null>;
@@ -142,6 +162,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
   const [socket, setSocket] = useState<Socket | null>(null);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [draftsByConversation, setDraftsByConversation] = useState<Record<string, string>>({});
+  const [favoriteConversationIds, setFavoriteConversationIds] = useState<string[]>([]);
   const [typingByConversation, setTypingByConversation] = useState<Record<string, boolean>>({});
   const [socketConnected, setSocketConnected] = useState(false);
   const [pendingOutboxCount, setPendingOutboxCount] = useState(0);
@@ -192,17 +214,34 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     setFailedOutboxCount(failed);
   }, [userId]);
 
+  const refreshDrafts = useCallback(async () => {
+    if (!userId) {
+      setDraftsByConversation({});
+      return;
+    }
+    const drafts = await loadAllDrafts(userId).catch(() => ({}));
+    setDraftsByConversation(drafts);
+  }, [userId]);
+
   const refreshInbox = useCallback(async () => {
     if (!userId) return;
-    const cached = await loadConversations(userId);
+    const [cached, drafts, favs] = await Promise.all([
+      loadConversations(userId),
+      loadAllDrafts(userId).catch(() => ({})),
+      loadFavoriteConversationIds(userId).catch(() => []),
+    ]);
+    setDraftsByConversation(drafts);
+    setFavoriteConversationIds(favs);
     const activeOpenId = activeConversationIdRef.current;
     if (cached.length > 0) {
       setConversations(
-        activeOpenId
-          ? cached.map((c) =>
-              c.id === activeOpenId ? { ...c, unreadCount: 0, isMarkedUnread: false } : c
-            )
-          : cached
+        sortAndDedupeConversations(
+          activeOpenId
+            ? cached.map((c) =>
+                c.id === activeOpenId ? { ...c, unreadCount: 0, isMarkedUnread: false } : c
+              )
+            : cached
+        )
       );
     }
     const activeToken = tokenRef.current;
@@ -213,11 +252,13 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         { token: activeToken, deviceId }
       );
       const currentOpenId = activeConversationIdRef.current;
-      const normalized = currentOpenId
-        ? data.conversations.map((c) =>
-            c.id === currentOpenId ? { ...c, unreadCount: 0, isMarkedUnread: false } : c
-          )
-        : data.conversations;
+      const normalized = sortAndDedupeConversations(
+        currentOpenId
+          ? data.conversations.map((c) =>
+              c.id === currentOpenId ? { ...c, unreadCount: 0, isMarkedUnread: false } : c
+            )
+          : data.conversations
+      );
       setConversations(normalized);
       await upsertConversations(userId, normalized);
     } catch {
@@ -241,7 +282,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const conv = conversationsRef.current.find((c) => c.id === msg.conversationId);
       const mutedUntilMs = conv?.mutedUntil ? new Date(conv.mutedUntil).getTime() : 0;
       if (mutedUntilMs && mutedUntilMs > Date.now()) return;
-      const senderName = conv?.peer?.displayName ?? conv?.title ?? "New message";
+      const isGroup = conv?.type === "group" || conv?.type === "channel";
+      const senderName = conv?.peer?.displayName ?? conv?.title ?? (isGroup ? "Group message" : "New message");
       const preview = msg.body?.trim() || "New message";
       void showIncomingMessageNotification({
         ownerUserId: userId,
@@ -249,6 +291,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         conversationId: msg.conversationId,
         senderName,
         body: preview,
+        isGroup,
       });
     },
     [userId]
@@ -304,8 +347,41 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         for (const msg of flushRes.updatedMessages) {
           emitConversationEvent(msg.conversationId, { type: "message_upsert", message: msg });
         }
+        // Drain any offline direct replies queued by Android NodusMessageActionReceiver
+        const nativeReplies = await consumePendingNativeReplies();
+        for (const nr of nativeReplies) {
+          await mobileApiRequest(`/api/v1/conversations/${nr.conversationId}/messages`, {
+            method: "POST",
+            token: activeToken,
+            deviceId,
+            body: {
+              clientMsgId: nr.clientMsgId,
+              body: nr.body,
+              type: "text",
+              transport: "cloud",
+              clientCreatedAt: nr.createdAt,
+            },
+          }).catch(() => {
+            // Re-enqueuing could duplicate if server already accepted; delta sync reconciles.
+          });
+        }
         const delta = await pullDeltaMessages(userId, activeToken, deviceId);
         await flushPendingDeliveryAcks(userId, activeToken, deviceId).catch(() => 0);
+        // Flush queued offline conversation preferences (pin/archive/mute/mark-unread)
+        const pendingPrefs = await loadPendingConvPrefs(userId).catch(() => []);
+        for (const entry of pendingPrefs) {
+          try {
+            await mobileApiRequest(`/api/v1/conversations/${entry.conversationId}/preferences`, {
+              method: "PATCH",
+              token: activeToken,
+              deviceId,
+              body: entry.patch,
+            });
+            await removePendingConvPrefs(userId, entry.conversationId);
+          } catch {
+            // Keep queued for next sync
+          }
+        }
         const allowNotify = hasSyncedOnceRef.current;
         hasSyncedOnceRef.current = true;
         for (const msg of delta) {
@@ -326,6 +402,20 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     inFlightSyncRef.current = task;
     return task;
   }, [userId, deviceId, refreshInbox, refreshPendingCount, emitConversationEvent, maybeNotifyIncomingMessage]);
+
+  // Keep OS app icon badge strictly synchronized with non-archived unread counts
+  useEffect(() => {
+    if (!userId) {
+      void updateAppBadgeCount(0);
+      return;
+    }
+    const totalUnread = conversations.reduce((sum, c) => {
+      if (c.isArchived) return sum;
+      if (c.unreadCount > 0) return sum + c.unreadCount;
+      return c.isMarkedUnread ? sum + 1 : sum;
+    }, 0);
+    void updateAppBadgeCount(totalUnread);
+  }, [userId, conversations]);
 
   // Bridge live direct nearby messages & ACKs from NearbyProvider into open chats
   useEffect(() => {
@@ -1118,25 +1208,71 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const updateConversationPrefs = useCallback(
     async (
       conversationId: string,
-      patch: { isPinned?: boolean; isArchived?: boolean; mutedUntil?: string | null }
+      patch: {
+        isPinned?: boolean;
+        isArchived?: boolean;
+        isMarkedUnread?: boolean;
+        mutedUntil?: string | null;
+      }
     ) => {
-      const activeToken = tokenRef.current;
-      if (!activeToken) return;
-      const res = await mobileApiRequest<{ conversation: ConversationSummary }>(
-        `/api/v1/conversations/${conversationId}/preferences`,
-        {
-          method: "PATCH",
-          token: activeToken,
-          deviceId,
-          body: patch,
-        }
-      );
+      // Optimistically update React state + SQLite immediately (works completely offline!)
       setConversations((prev) =>
-        prev.map((c) => (c.id === conversationId ? res.conversation : c))
+        sortAndDedupeConversations(
+          prev.map((c) => (c.id === conversationId ? { ...c, ...patch } : c))
+        )
       );
-      void refreshInbox();
+      if (userId) {
+        await patchConversationLocal(userId, conversationId, patch).catch(() => null);
+      }
+      const activeToken = tokenRef.current;
+      if (!activeToken) {
+        if (userId) await enqueuePendingConvPrefs(userId, conversationId, patch).catch(() => {});
+        return;
+      }
+      try {
+        const res = await mobileApiRequest<{ conversation: ConversationSummary }>(
+          `/api/v1/conversations/${conversationId}/preferences`,
+          {
+            method: "PATCH",
+            token: activeToken,
+            deviceId,
+            body: patch,
+          }
+        );
+        if (userId) {
+          await removePendingConvPrefs(userId, conversationId).catch(() => {});
+        }
+        setConversations((prev) =>
+          sortAndDedupeConversations(
+            prev.map((c) => (c.id === conversationId ? res.conversation : c))
+          )
+        );
+      } catch {
+        // Offline or transient failure — queue durably for next reconnect sync
+        if (userId) await enqueuePendingConvPrefs(userId, conversationId, patch).catch(() => {});
+      }
     },
-    [deviceId, refreshInbox]
+    [deviceId, userId]
+  );
+
+  const markConversationUnread = useCallback(
+    async (conversationId: string) => {
+      await updateConversationPrefs(conversationId, { isMarkedUnread: true });
+    },
+    [updateConversationPrefs]
+  );
+
+  const toggleFavoriteConversation = useCallback(
+    async (conversationId: string) => {
+      if (!userId) return;
+      const isFav = favoriteConversationIds.includes(conversationId);
+      const next = isFav
+        ? favoriteConversationIds.filter((x) => x !== conversationId)
+        : [...favoriteConversationIds, conversationId];
+      setFavoriteConversationIds(next);
+      await setFavoriteConversationLocal(userId, conversationId, !isFav).catch(() => {});
+    },
+    [userId, favoriteConversationIds]
   );
 
   const getStorageStats = useCallback(async () => {
@@ -1154,6 +1290,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<ChatContextValue>(
     () => ({
       conversations,
+      draftsByConversation,
+      favoriteConversationIds,
       typingByConversation,
       socket,
       socketConnected,
@@ -1171,6 +1309,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       retryAllFailed,
       removeLocalMessage,
       markConversationRead,
+      markConversationUnread,
+      toggleFavoriteConversation,
+      refreshDrafts,
       joinConversation,
       leaveConversation,
       emitTyping,
@@ -1189,6 +1330,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       conversations,
+      draftsByConversation,
+      favoriteConversationIds,
       typingByConversation,
       socket,
       socketConnected,
@@ -1206,6 +1349,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       retryAllFailed,
       removeLocalMessage,
       markConversationRead,
+      markConversationUnread,
+      toggleFavoriteConversation,
+      refreshDrafts,
       joinConversation,
       leaveConversation,
       emitTyping,

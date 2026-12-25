@@ -80,5 +80,11 @@
       android:name="com.nodus.nearby.NodusCallActionReceiver"
       android:enabled="true"
       android:exported="false" />
+
+    <!-- Handles inline RemoteInput Reply, Mark as Read & Dismiss message notification actions -->
+    <receiver
+      android:name="com.nodus.nearby.NodusMessageActionReceiver"
+      android:enabled="true"
+      android:exported="false" />
   </application>
 </manifest>

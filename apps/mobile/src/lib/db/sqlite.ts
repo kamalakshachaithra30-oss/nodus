@@ -23,7 +23,7 @@ import type {
 // =============================================================================
 
 const DB_NAME = "nodus_mobile_v1.db";
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 let dbInstance: SQLite.SQLiteDatabase | null = null;
 
@@ -276,6 +276,28 @@ async function migrateDatabase(db: SQLite.SQLiteDatabase): Promise<void> {
       );
       CREATE INDEX IF NOT EXISTS idx_pending_acks_due
         ON pending_acks (owner_user_id, next_retry_at_ms ASC);
+
+      PRAGMA user_version = 4;
+    `);
+  }
+
+  if (current < 5) {
+    // Phase 4: Local favorites & offline conversation preference sync queue
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS conversation_favorites (
+        owner_user_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (owner_user_id, conversation_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS pending_conv_prefs (
+        owner_user_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        patch_json TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (owner_user_id, conversation_id)
+      );
 
       PRAGMA user_version = ${SCHEMA_VERSION};
     `);
@@ -1083,6 +1105,120 @@ export async function loadDraft(ownerUserId: string, conversationId: string): Pr
   return row?.text ?? "";
 }
 
+export async function loadAllDrafts(ownerUserId: string): Promise<Record<string, string>> {
+  const db = await getMobileDb();
+  const rows = await db.getAllAsync<{ conversation_id: string; text: string }>(
+    `SELECT conversation_id, text FROM drafts WHERE owner_user_id = ? AND length(trim(text)) > 0`,
+    [ownerUserId]
+  );
+  const out: Record<string, string> = {};
+  for (const r of rows) out[r.conversation_id] = r.text;
+  return out;
+}
+
+export async function patchConversationLocal(
+  ownerUserId: string,
+  conversationId: string,
+  patch: Partial<Pick<ConversationSummary, "isPinned" | "isArchived" | "mutedUntil" | "isMarkedUnread" | "unreadCount">>
+): Promise<ConversationSummary | null> {
+  const db = await getMobileDb();
+  const row = await db.getFirstAsync<{ json_data: string }>(
+    `SELECT json_data FROM conversations WHERE owner_user_id = ? AND id = ?`,
+    [ownerUserId, conversationId]
+  );
+  if (!row) return null;
+  const updated: ConversationSummary = {
+    ...(JSON.parse(row.json_data) as ConversationSummary),
+    ...patch,
+  };
+  await db.runAsync(
+    `UPDATE conversations SET json_data = ?, updated_at = ?
+     WHERE owner_user_id = ? AND id = ?`,
+    [JSON.stringify(updated), Date.now(), ownerUserId, conversationId]
+  );
+  return updated;
+}
+
+export async function loadFavoriteConversationIds(ownerUserId: string): Promise<string[]> {
+  const db = await getMobileDb();
+  const rows = await db.getAllAsync<{ conversation_id: string }>(
+    `SELECT conversation_id FROM conversation_favorites WHERE owner_user_id = ?`,
+    [ownerUserId]
+  );
+  return rows.map((r) => r.conversation_id);
+}
+
+export async function setFavoriteConversationLocal(
+  ownerUserId: string,
+  conversationId: string,
+  favorite: boolean
+): Promise<void> {
+  const db = await getMobileDb();
+  if (favorite) {
+    await db.runAsync(
+      `INSERT OR REPLACE INTO conversation_favorites (owner_user_id, conversation_id, created_at_ms)
+       VALUES (?, ?, ?)`,
+      [ownerUserId, conversationId, Date.now()]
+    );
+  } else {
+    await db.runAsync(
+      `DELETE FROM conversation_favorites WHERE owner_user_id = ? AND conversation_id = ?`,
+      [ownerUserId, conversationId]
+    );
+  }
+}
+
+export async function enqueuePendingConvPrefs(
+  ownerUserId: string,
+  conversationId: string,
+  patch: Record<string, unknown>
+): Promise<void> {
+  const db = await getMobileDb();
+  const existing = await db.getFirstAsync<{ patch_json: string }>(
+    `SELECT patch_json FROM pending_conv_prefs WHERE owner_user_id = ? AND conversation_id = ?`,
+    [ownerUserId, conversationId]
+  );
+  const merged = {
+    ...(existing ? (JSON.parse(existing.patch_json) as Record<string, unknown>) : {}),
+    ...patch,
+  };
+  await db.runAsync(
+    `INSERT INTO pending_conv_prefs (owner_user_id, conversation_id, patch_json, updated_at_ms)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (owner_user_id, conversation_id) DO UPDATE SET
+       patch_json = excluded.patch_json,
+       updated_at_ms = excluded.updated_at_ms`,
+    [ownerUserId, conversationId, JSON.stringify(merged), Date.now()]
+  );
+}
+
+export async function loadPendingConvPrefs(
+  ownerUserId: string
+): Promise<Array<{ conversationId: string; patch: Record<string, unknown> }>> {
+  const db = await getMobileDb();
+  const rows = await db.getAllAsync<{ conversation_id: string; patch_json: string }>(
+    `SELECT conversation_id, patch_json FROM pending_conv_prefs
+     WHERE owner_user_id = ?
+     ORDER BY updated_at_ms ASC`,
+    [ownerUserId]
+  );
+  return rows.map((r) => ({
+    conversationId: r.conversation_id,
+    patch: JSON.parse(r.patch_json) as Record<string, unknown>,
+  }));
+}
+
+export async function removePendingConvPrefs(
+  ownerUserId: string,
+  conversationId: string
+): Promise<void> {
+  const db = await getMobileDb();
+  await db.runAsync(
+    `DELETE FROM pending_conv_prefs WHERE owner_user_id = ? AND conversation_id = ?`,
+    [ownerUserId, conversationId]
+  );
+}
+
 export async function savePairedDevices(ownerUserId: string, items: PairedDeviceRecord[]): Promise<void> {
   const db = await getMobileDb();
   await db.withTransactionAsync(async () => {
@@ -1471,6 +1607,53 @@ export async function markPendingDeliveryAckRetry(
   });
 }
 
+export interface DatabaseIntegrityReport {
+  ok: boolean;
+  schemaVersion: number;
+  journalMode: string;
+  integrityCheck: string;
+  conversations: number;
+  messages: number;
+  pendingOutbox: number;
+  encryptedAtRest: boolean;
+}
+
+/**
+ * Non-destructive health & integrity check verifying SQLite schema version,
+ * `PRAGMA integrity_check`, and row counts for the active user scope.
+ */
+export async function verifyDatabaseIntegrity(
+  ownerUserId: string
+): Promise<DatabaseIntegrityReport> {
+  const db = await getMobileDb();
+  const verRow = await db.getFirstAsync<{ user_version: number }>("PRAGMA user_version");
+  const modeRow = await db.getFirstAsync<{ journal_mode: string }>("PRAGMA journal_mode");
+  const checkRow = await db.getFirstAsync<{ integrity_check: string }>("PRAGMA integrity_check");
+  const convRow = await db.getFirstAsync<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM conversations WHERE owner_user_id = ?",
+    [ownerUserId]
+  );
+  const msgRow = await db.getFirstAsync<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM messages WHERE owner_user_id = ?",
+    [ownerUserId]
+  );
+  const outRow = await db.getFirstAsync<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM outbox WHERE owner_user_id = ?",
+    [ownerUserId]
+  );
+  const status = String(checkRow?.integrity_check ?? "unknown");
+  return {
+    ok: status.toLowerCase() === "ok",
+    schemaVersion: Number(verRow?.user_version ?? SCHEMA_VERSION),
+    journalMode: String(modeRow?.journal_mode ?? "unknown"),
+    integrityCheck: status,
+    conversations: Number(convRow?.c ?? 0),
+    messages: Number(msgRow?.c ?? 0),
+    pendingOutbox: Number(outRow?.c ?? 0),
+    encryptedAtRest: false,
+  };
+}
+
 export async function clearUserScope(ownerUserId: string): Promise<void> {
   const db = await getMobileDb();
   await db.withTransactionAsync(async () => {
@@ -1492,6 +1675,8 @@ export async function clearUserScope(ownerUserId: string): Promise<void> {
       "notifications_cache",
       "notified_messages",
       "pending_acks",
+      "conversation_favorites",
+      "pending_conv_prefs",
     ]) {
       await db.runAsync(`DELETE FROM ${table} WHERE owner_user_id = ?`, [ownerUserId]);
     }

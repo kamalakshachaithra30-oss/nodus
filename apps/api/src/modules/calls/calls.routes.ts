@@ -185,6 +185,26 @@ export function createCallsRouter(
                     byUserId: call.initiatorUserId,
                   });
                 }
+                if (pushNotifier && missedCall.peerUserId) {
+                  const callerName = recipientCall.peerDisplayName ?? "Caller";
+                  void pushNotifier.notifyUsers([missedCall.peerUserId], {
+                    title:
+                      missedCall.mediaKind === "video"
+                        ? "Missed video call"
+                        : "Missed voice call",
+                    body: `From ${callerName}`,
+                    channelId: "nodus_calls",
+                    tag: `call_missed:${missedCall.id}`,
+                    threadId: missedCall.conversationId,
+                    data: {
+                      type: "call_missed",
+                      callId: missedCall.id,
+                      conversationId: missedCall.conversationId,
+                      mediaKind: missedCall.mediaKind,
+                      title: callerName,
+                    },
+                  });
+                }
               })
               .catch(() => {
                 // Already accepted, declined, or ended before timeout fired
@@ -234,6 +254,55 @@ export function createCallsRouter(
             (x): x is string => Boolean(x)
           );
           getRealtime()?.emitToUsers(notify, event, { call, byUserId: req.auth!.userId });
+          // Dismiss any ringing call notification on all devices when answered, declined,
+          // missed, or ended before connection.
+          if (
+            pushNotifier &&
+            (nextState === "ACCEPTED" ||
+              nextState === "DECLINED" ||
+              nextState === "ENDED" ||
+              nextState === "MISSED")
+          ) {
+            const isMissedPush =
+              nextState === "MISSED" ||
+              (nextState === "ENDED" && !call.connectedAt && req.auth!.userId === call.initiatorUserId);
+            const otherParticipants = notify.filter((uid) => uid !== req.auth!.userId);
+            if (isMissedPush && call.peerUserId && call.peerUserId !== req.auth!.userId) {
+              const peerCall =
+                (await callsStore.getCall(call.id, call.peerUserId).catch(() => null)) ?? call;
+              const callerName = peerCall.peerDisplayName ?? "Caller";
+              void pushNotifier.notifyUsers([call.peerUserId], {
+                title: call.mediaKind === "video" ? "Missed video call" : "Missed voice call",
+                body: `From ${callerName}`,
+                channelId: "nodus_calls",
+                tag: `call_missed:${call.id}`,
+                threadId: call.conversationId,
+                data: {
+                  type: "call_missed",
+                  callId: call.id,
+                  conversationId: call.conversationId,
+                  mediaKind: call.mediaKind,
+                  title: callerName,
+                },
+              });
+            }
+            const cancelTargets = nextState === "ACCEPTED" ? notify : otherParticipants;
+            if (cancelTargets.length > 0) {
+              void pushNotifier.notifyUsers(cancelTargets, {
+                title: "Call ended",
+                body: "",
+                channelId: "nodus_calls",
+                tag: `call_cancel:${call.id}`,
+                threadId: call.conversationId,
+                data: {
+                  type: "call_cancelled",
+                  callId: call.id,
+                  conversationId: call.conversationId,
+                  reason: nextState.toLowerCase(),
+                },
+              });
+            }
+          }
           sendSuccess(res, { call });
         } catch (err) {
           next(err);
