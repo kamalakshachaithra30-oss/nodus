@@ -449,9 +449,81 @@ export async function upsertMessage(
   return { duplicate };
 }
 
+export async function upsertMessagesBatch(
+  ownerUserId: string,
+  items: MessageRecord[]
+): Promise<void> {
+  if (items.length === 0) return;
+  const db = await getMobileDb();
+  await db.withTransactionAsync(async () => {
+    for (const message of items) {
+      const existing = await db.getFirstAsync<{ delivery_status: string; json_data: string }>(
+        `SELECT delivery_status, json_data FROM messages
+         WHERE owner_user_id = ? AND client_msg_id = ?`,
+        [ownerUserId, message.clientMsgId]
+      );
+      let merged: MessageRecord = message;
+      if (existing) {
+        const oldMsg = JSON.parse(existing.json_data) as MessageRecord;
+        const oldRank = STATUS_RANK[existing.delivery_status] ?? 0;
+        const newRank = STATUS_RANK[message.deliveryStatus] ?? 0;
+        merged = {
+          ...oldMsg,
+          ...message,
+          body: message.deletedForAllAt
+            ? null
+            : message.body !== null && message.body !== undefined
+              ? message.body
+              : oldMsg.body,
+          deliveryStatus:
+            newRank >= oldRank
+              ? message.deliveryStatus
+              : (existing.delivery_status as MessageRecord["deliveryStatus"]),
+        };
+        await db.runAsync(
+          `UPDATE messages
+           SET id = ?, delivery_status = ?, server_seq = COALESCE(?, server_seq),
+               rev = COALESCE(?, rev), json_data = ?
+           WHERE owner_user_id = ? AND client_msg_id = ?`,
+          [
+            merged.id,
+            merged.deliveryStatus,
+            merged.serverSeq ?? null,
+            merged.rev ?? null,
+            JSON.stringify(merged),
+            ownerUserId,
+            merged.clientMsgId,
+          ]
+        );
+      } else {
+        await db.runAsync(
+          `INSERT INTO messages (
+             owner_user_id, client_msg_id, id, conversation_id, sender_id,
+             origin_transport, delivery_status, server_seq, rev, client_created_at, json_data
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            ownerUserId,
+            message.clientMsgId,
+            message.id,
+            message.conversationId,
+            message.senderId,
+            message.originTransport,
+            message.deliveryStatus,
+            message.serverSeq ?? null,
+            message.rev ?? null,
+            message.clientCreatedAt,
+            JSON.stringify(message),
+          ]
+        );
+      }
+    }
+  });
+}
+
 /**
  * Updates only delivery status (and optional failure reason) without ever
- * overwriting message body or metadata.
+ * overwriting message body or metadata. Also keeps cached conversation list
+ * preview ticks (`conversations.lastMessage.deliveryStatus`) in sync!
  */
 export async function updateMessageStatus(
   ownerUserId: string,
@@ -483,6 +555,34 @@ export async function updateMessageStatus(
      WHERE owner_user_id = ? AND client_msg_id = ?`,
     [effectiveStatus, JSON.stringify(updated), ownerUserId, existing.clientMsgId]
   );
+
+  // Sync chat-list preview tick status so blue ticks persist outside the chat too
+  const convRow = await db.getFirstAsync<{ json_data: string }>(
+    `SELECT json_data FROM conversations WHERE owner_user_id = ? AND id = ?`,
+    [ownerUserId, existing.conversationId]
+  );
+  if (convRow) {
+    const conv = JSON.parse(convRow.json_data) as ConversationSummary;
+    if (
+      conv.lastMessage &&
+      (conv.lastMessage.id === existing.id || conv.lastMessage.id === existing.clientMsgId)
+    ) {
+      const prevRank = STATUS_RANK[conv.lastMessage.deliveryStatus ?? "server_stored"] ?? 0;
+      const effRank = STATUS_RANK[effectiveStatus] ?? 0;
+      if (effectiveStatus === "failed" || effRank >= prevRank) {
+        const updatedConv: ConversationSummary = {
+          ...conv,
+          lastMessage: { ...conv.lastMessage, deliveryStatus: effectiveStatus },
+        };
+        await db.runAsync(
+          `UPDATE conversations SET json_data = ?, updated_at = ?
+           WHERE owner_user_id = ? AND id = ?`,
+          [JSON.stringify(updatedConv), Date.now(), ownerUserId, existing.conversationId]
+        );
+      }
+    }
+  }
+
   return updated;
 }
 

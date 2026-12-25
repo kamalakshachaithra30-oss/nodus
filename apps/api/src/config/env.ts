@@ -38,7 +38,9 @@ const EnvSchema = z.object({
   TURN_URLS: z.string().optional(),
   TURN_AUTH_SECRET: z.string().optional(),
   TURN_CREDENTIAL_TTL_SEC: z.coerce.number().int().min(300).max(86400).default(3600),
-  // Phase 9: Provider-independent AI configuration (backend-only secrets!)
+  // Optional direct Firebase Cloud Messaging v1 service account JSON (backend-only!)
+  FIREBASE_SERVICE_ACCOUNT_JSON: z.string().optional(),
+  // Optional free-tier Google AI Studio Gemini key
   AI_DEFAULT_PROVIDER: z.enum(["gemini", "openai_compatible", "ollama"]).optional(),
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_MODEL: z.string().default("gemini-2.0-flash"),

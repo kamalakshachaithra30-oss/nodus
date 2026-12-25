@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
-import { Alert, Modal, Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Alert, AppState, Modal, Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import * as SecureStore from "expo-secure-store";
 import { Download, ShieldCheck, X } from "lucide-react-native";
 import type { AndroidUpdateCheckResponse } from "@nodus/shared-types";
 import { useAuth } from "@/context/AuthContext";
@@ -8,6 +9,9 @@ import {
   checkForAndroidUpdate,
   downloadVerifyAndInstallApk,
 } from "@/lib/app-updater";
+import { showAppUpdateNotification } from "@/lib/notifications";
+
+const LAST_NOTIFIED_VERSION_KEY = "nodus_last_notified_update_vc";
 
 /**
  * Checks for published Android production updates once per launch.
@@ -22,23 +26,43 @@ export function AppUpdateBanner() {
   const [busy, setBusy] = useState(false);
   const [stageText, setStageText] = useState<string | null>(null);
   const [progress, setProgress] = useState(0);
+  const notifiedVersionRef = useRef<number | null>(null);
+
+  const checkAndNotify = useCallback(async () => {
+    if (Platform.OS !== "android") return;
+    try {
+      const res = await checkForAndroidUpdate("production");
+      if (!res?.updateAvailable || !res.latest) return;
+      setUpdate(res);
+
+      const vc = res.latest.versionCode;
+      if (notifiedVersionRef.current === vc) return;
+      const stored = await SecureStore.getItemAsync(LAST_NOTIFIED_VERSION_KEY).catch(() => null);
+      if (Number(stored) === vc) {
+        notifiedVersionRef.current = vc;
+        return;
+      }
+      notifiedVersionRef.current = vc;
+      await SecureStore.setItemAsync(LAST_NOTIFIED_VERSION_KEY, String(vc)).catch(() => {});
+      void showAppUpdateNotification({
+        versionName: res.latest.versionName,
+        versionCode: vc,
+        fileSizeBytes: res.latest.fileSizeBytes,
+        mandatory: res.mandatory,
+      });
+    } catch {
+      // Offline or server unreachable — never block app startup
+    }
+  }, []);
 
   useEffect(() => {
     if (Platform.OS !== "android") return;
-    let mounted = true;
-    void checkForAndroidUpdate("production")
-      .then((res) => {
-        if (mounted && res?.updateAvailable && res.latest) {
-          setUpdate(res);
-        }
-      })
-      .catch(() => {
-        // Offline or server unreachable — never block app startup
-      });
-    return () => {
-      mounted = false;
-    };
-  }, []);
+    void checkAndNotify();
+    const sub = AppState.addEventListener("change", (state) => {
+      if (state === "active") void checkAndNotify();
+    });
+    return () => sub.remove();
+  }, [checkAndNotify]);
 
   if (!update?.latest || (dismissed && !update.mandatory)) return null;
   const latest = update.latest;

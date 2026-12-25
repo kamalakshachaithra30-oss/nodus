@@ -12,6 +12,8 @@ test-results/
 .env.local
 .env.*.local
 !.env.example
+google-services.json
+firebase-service-account*.json
 
 *.log
 npm-debug.log*

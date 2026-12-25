@@ -9,6 +9,7 @@ import {
   type SfuStatusResponse,
 } from "@nodus/shared-types";
 import { AppError } from "../../lib/errors.js";
+import type { PushNotifier } from "../../lib/push-notifications.js";
 import { sendSuccess } from "../../lib/http.js";
 import { validate } from "../../middleware/validate.js";
 import type { RealtimeHub } from "../../realtime/socket-server.js";
@@ -23,7 +24,8 @@ const HistoryQuery = z.object({
 export function createCallsRouter(
   callsStore: CallsStore,
   authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
-  getRealtime: () => RealtimeHub | null
+  getRealtime: () => RealtimeHub | null,
+  pushNotifier?: PushNotifier
 ) {
   const router = Router();
   const ringTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -131,6 +133,20 @@ export function createCallsRouter(
             call: recipientCall,
             fromUserId: req.auth!.userId,
           });
+          if (pushNotifier) {
+            const callerName = recipientCall.peerDisplayName ?? "Incoming call";
+            void pushNotifier.notifyUsers([call.peerUserId], {
+              title:
+                call.mediaKind === "video" ? "Incoming video call" : "Incoming voice call",
+              body: callerName,
+              channelId: "nodus_calls",
+              data: {
+                type: "call_invite",
+                callId: call.id,
+                title: callerName,
+              },
+            });
+          }
 
           // Server-side 45s ring timeout: auto-transition unanswered calls to MISSED
           const timer = setTimeout(() => {

@@ -5,6 +5,7 @@ import type { Redis } from "ioredis";
 import { getAllowedOrigins, type AppEnv } from "./config/env.js";
 import type { Logger } from "./config/logger.js";
 import { RedisCache } from "./lib/cache.js";
+import type { PushNotifier } from "./lib/push-notifications.js";
 import {
   createAuthenticateMiddleware,
   createSupabaseTokenVerifier,
@@ -62,11 +63,12 @@ export interface AppDependencies {
   releaseStorage?: ReleaseStorageAdapter;
   redis: Redis | null;
   tokenVerifier?: TokenVerifier;
+  pushNotifier?: PushNotifier;
   getRealtime?: () => RealtimeHub | null;
 }
 
 export function createApp(deps: AppDependencies) {
-  const { env, logger, store, messagingStore, nearbyStore, meshStore, groupsStore, callsStore, aiStore, aiOrchestrator, securityStore, releasesStore, releaseStorage, redis } = deps;
+  const { env, logger, store, messagingStore, nearbyStore, meshStore, groupsStore, callsStore, aiStore, aiOrchestrator, securityStore, releasesStore, releaseStorage, redis, pushNotifier } = deps;
   const getRealtime = deps.getRealtime ?? (() => null);
   const app = express();
   const allowedOrigins = getAllowedOrigins(env.WEB_ORIGIN);
@@ -132,7 +134,10 @@ export function createApp(deps: AppDependencies) {
       "/api/v1/conversations",
       createConversationsRouter(messagingStore, redis, authenticate, getRealtime, cache)
     );
-    app.use("/api/v1/messages", createMessagesRouter(messagingStore, authenticate, getRealtime, cache));
+    app.use(
+      "/api/v1/messages",
+      createMessagesRouter(messagingStore, authenticate, getRealtime, cache, pushNotifier)
+    );
     app.use("/api/v1/notifications", createNotificationsRouter(messagingStore, authenticate, cache));
   }
 
@@ -150,7 +155,7 @@ export function createApp(deps: AppDependencies) {
   }
 
   if (callsStore) {
-    app.use("/api/v1/calls", createCallsRouter(callsStore, authenticate, getRealtime));
+    app.use("/api/v1/calls", createCallsRouter(callsStore, authenticate, getRealtime, pushNotifier));
   }
 
   if (aiStore && aiOrchestrator) {
@@ -170,6 +175,7 @@ export function createApp(deps: AppDependencies) {
         releasesStore,
         storage: releaseStorage,
         authenticate,
+        pushNotifier,
       })
     );
     app.use(

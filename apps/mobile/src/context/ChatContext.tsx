@@ -35,6 +35,7 @@ import {
   updateMessageStatus,
   upsertConversations,
   upsertMessage,
+  upsertMessagesBatch,
   type MobileStorageStats,
 } from "@/lib/db/sqlite";
 import { showIncomingMessageNotification } from "@/lib/notifications";
@@ -63,6 +64,9 @@ interface ChatContextValue {
   failedOutboxCount: number;
   syncing: boolean;
   refreshInbox: () => Promise<void>;
+  getLocalConversationMessages: (conversationId: string) => Promise<MessageRecord[]>;
+  getCachedMessagesSync: (conversationId: string) => MessageRecord[];
+  syncConversationMessages: (conversationId: string) => Promise<MessageRecord[]>;
   getConversationMessages: (conversationId: string) => Promise<MessageRecord[]>;
   sendMessage: (
     conversationId: string,
@@ -75,6 +79,16 @@ interface ChatContextValue {
   markConversationRead: (conversationId: string, lastReadMessageId?: string) => void;
   joinConversation: (conversationId: string) => void;
   leaveConversation: (conversationId: string) => void;
+  emitTyping: (conversationId: string, isTyping: boolean) => void;
+  reactToMessage: (conversationId: string, messageId: string, emoji: string) => Promise<void>;
+  editRemoteMessage: (conversationId: string, messageId: string, body: string) => Promise<void>;
+  togglePinMessage: (conversationId: string, messageId: string, pinned: boolean) => Promise<void>;
+  toggleBookmarkMessage: (conversationId: string, messageId: string, bookmarked: boolean) => Promise<void>;
+  deleteRemoteMessage: (conversationId: string, messageId: string, scope: "me" | "everyone") => Promise<void>;
+  updateConversationPrefs: (
+    conversationId: string,
+    patch: { isPinned?: boolean; isArchived?: boolean; mutedUntil?: string | null }
+  ) => Promise<void>;
   syncNow: () => Promise<void>;
   getStorageStats: () => Promise<MobileStorageStats | null>;
   clearCacheOnly: () => Promise<void>;
@@ -89,7 +103,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   const socketRef = useRef<Socket | null>(null);
   const listenersRef = useRef<Map<string, Set<ConversationListener>>>(new Map());
   const conversationsRef = useRef<ConversationSummary[]>([]);
+  const messageCacheRef = useRef<Map<string, MessageRecord[]>>(new Map());
   const activeConversationIdRef = useRef<string | null>(null);
+  const hasSyncedOnceRef = useRef(false);
   const notifiedMsgIdsRef = useRef<Set<string>>(new Set());
   const typingTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
@@ -184,6 +200,33 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     }
   }, [userId, deviceId]);
 
+  const maybeNotifyIncomingMessage = useCallback(
+    (msg: MessageRecord) => {
+      if (!userId || msg.senderId === userId || msg.deletedForAllAt) return;
+      const viewingThisChat =
+        activeConversationIdRef.current === msg.conversationId &&
+        AppState.currentState === "active";
+      if (viewingThisChat) return;
+      if (notifiedMsgIdsRef.current.has(msg.id)) return;
+      notifiedMsgIdsRef.current.add(msg.id);
+      if (notifiedMsgIdsRef.current.size > 200) {
+        const first = notifiedMsgIdsRef.current.values().next().value;
+        if (first) notifiedMsgIdsRef.current.delete(first);
+      }
+      const conv = conversationsRef.current.find((c) => c.id === msg.conversationId);
+      const mutedUntilMs = conv?.mutedUntil ? new Date(conv.mutedUntil).getTime() : 0;
+      if (mutedUntilMs && mutedUntilMs > Date.now()) return;
+      const senderName = conv?.peer?.displayName ?? conv?.title ?? "New message";
+      const preview = msg.body?.trim() || "New message";
+      void showIncomingMessageNotification({
+        conversationId: msg.conversationId,
+        senderName,
+        body: preview,
+      });
+    },
+    [userId]
+  );
+
   const syncNow = useCallback(async () => {
     const activeToken = tokenRef.current;
     if (!userId || !activeToken || !deviceId) return;
@@ -194,8 +237,13 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         emitConversationEvent(msg.conversationId, { type: "message_upsert", message: msg });
       }
       const delta = await pullDeltaMessages(userId, activeToken, deviceId);
+      const allowNotify = hasSyncedOnceRef.current;
+      hasSyncedOnceRef.current = true;
       for (const msg of delta) {
         emitConversationEvent(msg.conversationId, { type: "message_upsert", message: msg });
+        if (allowNotify && msg.senderId !== userId && msg.deliveryStatus !== "read") {
+          maybeNotifyIncomingMessage(msg);
+        }
       }
       await refreshInbox();
       await refreshPendingCount();
@@ -204,7 +252,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setSyncing(false);
     }
-  }, [userId, deviceId, refreshInbox, refreshPendingCount, emitConversationEvent]);
+  }, [userId, deviceId, refreshInbox, refreshPendingCount, emitConversationEvent, maybeNotifyIncomingMessage]);
 
   // Key socket lifecycle on userId + hasToken + deviceId (NOT raw JWT string)
   // so token refreshes never tear down active calls or drop in-flight message ACKs.
@@ -265,26 +313,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             )
           );
           void clearConversationUnread(userId, msg.conversationId);
-        } else if (!notifiedMsgIdsRef.current.has(msg.id)) {
-          notifiedMsgIdsRef.current.add(msg.id);
-          if (notifiedMsgIdsRef.current.size > 200) {
-            const first = notifiedMsgIdsRef.current.values().next().value;
-            if (first) notifiedMsgIdsRef.current.delete(first);
-          }
-          const conv = conversationsRef.current.find((c) => c.id === msg.conversationId);
-          const mutedUntilMs = conv?.mutedUntil ? new Date(conv.mutedUntil).getTime() : 0;
-          if (!mutedUntilMs || mutedUntilMs <= Date.now()) {
-            const senderName =
-              conv?.peer?.displayName ?? conv?.title ?? "New message";
-            const preview = msg.deletedForAllAt
-              ? "Message deleted"
-              : msg.body?.trim() || "New message";
-            void showIncomingMessageNotification({
-              conversationId: msg.conversationId,
-              senderName,
-              body: preview,
-            });
-          }
+        } else {
+          maybeNotifyIncomingMessage(msg);
         }
       }
       emitConversationEvent(msg.conversationId, { type: "message_upsert", message: msg });
@@ -345,6 +375,30 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           );
           void clearConversationUnread(userId, payload.conversationId);
         }
+
+        // Update chat-list preview ticks immediately when the OTHER user delivers/reads
+        if (payload.userId !== userId) {
+          const idSet = new Set(payload.messageIds);
+          const nextRank = payload.state === "read" ? 8 : 7;
+          setConversations((prev) =>
+            prev.map((c) => {
+              if (c.id !== payload.conversationId || !c.lastMessage) return c;
+              if (c.lastMessage.senderId !== userId) return c;
+              const curStatus = c.lastMessage.deliveryStatus ?? "server_stored";
+              const curRank = curStatus === "read" ? 8 : curStatus === "delivered" ? 7 : 6;
+              if (nextRank < curRank) return c;
+              // Match either exact ID or update the latest own message when recipient read chat
+              if (idSet.size === 0 || idSet.has(c.lastMessage.id) || payload.state === "read") {
+                return {
+                  ...c,
+                  lastMessage: { ...c.lastMessage, deliveryStatus: payload.state },
+                };
+              }
+              return c;
+            })
+          );
+        }
+
         for (const mId of payload.messageIds) {
           const updated = await updateMessageStatus(userId, mId, payload.state);
           if (updated) {
@@ -428,7 +482,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       socketRef.current = null;
       setSocket(null);
     };
-  }, [userId, hasToken, deviceId, refreshInbox, refreshPendingCount, syncNow, emitConversationEvent]);
+  }, [userId, hasToken, deviceId, refreshInbox, refreshPendingCount, syncNow, emitConversationEvent, maybeNotifyIncomingMessage]);
 
   // Automatic foreground retry every 10s while unsent messages are queued
   useEffect(() => {
@@ -439,26 +493,49 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     return () => clearInterval(timer);
   }, [userId, hasToken, deviceId, pendingOutboxCount, syncNow]);
 
-  const getConversationMessages = useCallback(
+  const getCachedMessagesSync = useCallback(
+    (conversationId: string): MessageRecord[] => messageCacheRef.current.get(conversationId) ?? [],
+    []
+  );
+
+  const getLocalConversationMessages = useCallback(
     async (conversationId: string): Promise<MessageRecord[]> => {
       if (!userId) return [];
       const local = await loadMessages(userId, conversationId, 150);
+      messageCacheRef.current.set(conversationId, local);
+      return local;
+    },
+    [userId]
+  );
+
+  const syncConversationMessages = useCallback(
+    async (conversationId: string): Promise<MessageRecord[]> => {
+      if (!userId) return [];
       const activeToken = tokenRef.current;
-      if (!activeToken) return local;
+      if (!activeToken) return getLocalConversationMessages(conversationId);
       try {
         const data = await mobileApiRequest<{ messages: MessageRecord[] }>(
           `/api/v1/conversations/${conversationId}/messages?limit=60`,
           { token: activeToken, deviceId }
         );
-        for (const msg of data.messages) {
-          await upsertMessage(userId, msg);
-        }
-        return loadMessages(userId, conversationId, 150);
+        await upsertMessagesBatch(userId, data.messages);
+        const merged = await loadMessages(userId, conversationId, 150);
+        messageCacheRef.current.set(conversationId, merged);
+        return merged;
       } catch {
-        return local;
+        return getLocalConversationMessages(conversationId);
       }
     },
-    [userId, deviceId]
+    [userId, deviceId, getLocalConversationMessages]
+  );
+
+  const getConversationMessages = useCallback(
+    async (conversationId: string): Promise<MessageRecord[]> => {
+      const local = await getLocalConversationMessages(conversationId);
+      if (local.length > 0) return local;
+      return syncConversationMessages(conversationId);
+    },
+    [getLocalConversationMessages, syncConversationMessages]
   );
 
   const sendMessage = useCallback(
@@ -700,6 +777,146 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     socketRef.current?.emit(SOCKET_EVENTS.CONVERSATION_LEAVE, { conversationId });
   }, []);
 
+  const emitTyping = useCallback((conversationId: string, isTyping: boolean) => {
+    if (!socketRef.current?.connected) return;
+    socketRef.current.emit(
+      isTyping ? SOCKET_EVENTS.TYPING_START : SOCKET_EVENTS.TYPING_STOP,
+      { conversationId }
+    );
+  }, []);
+
+  const reactToMessage = useCallback(
+    async (conversationId: string, messageId: string, emoji: string) => {
+      const activeToken = tokenRef.current;
+      if (!activeToken) return;
+      try {
+        const res = await mobileApiRequest<{ reactions: MessageReactionSummary[] }>(
+          `/api/v1/messages/${messageId}/reactions`,
+          {
+            method: "POST",
+            token: activeToken,
+            deviceId,
+            body: { emoji },
+          }
+        );
+        emitConversationEvent(conversationId, {
+          type: "message_reaction",
+          messageId,
+          reactions: res.reactions,
+        });
+      } catch {
+        // Ignore reaction error when offline
+      }
+    },
+    [deviceId, emitConversationEvent]
+  );
+
+  const deleteRemoteMessage = useCallback(
+    async (conversationId: string, messageId: string, scope: "me" | "everyone") => {
+      if (scope === "me" && userId) {
+        await deleteLocalMessage(userId, messageId);
+      }
+      emitConversationEvent(conversationId, {
+        type: "message_deleted",
+        messageId,
+        scope,
+      });
+      const activeToken = tokenRef.current;
+      if (!activeToken) return;
+      await mobileApiRequest(`/api/v1/messages/${messageId}?scope=${scope}`, {
+        method: "DELETE",
+        token: activeToken,
+        deviceId,
+      }).catch(() => {});
+    },
+    [deviceId, userId, emitConversationEvent]
+  );
+
+  const editRemoteMessage = useCallback(
+    async (conversationId: string, messageId: string, body: string) => {
+      const activeToken = tokenRef.current;
+      if (!activeToken || !userId) return;
+      const res = await mobileApiRequest<{ message: MessageRecord }>(
+        `/api/v1/messages/${messageId}`,
+        {
+          method: "PATCH",
+          token: activeToken,
+          deviceId,
+          body: { body },
+        }
+      );
+      await upsertMessage(userId, res.message);
+      emitConversationEvent(conversationId, { type: "message_upsert", message: res.message });
+    },
+    [deviceId, userId, emitConversationEvent]
+  );
+
+  const togglePinMessage = useCallback(
+    async (conversationId: string, messageId: string, pinned: boolean) => {
+      const activeToken = tokenRef.current;
+      if (!activeToken || !userId) return;
+      await mobileApiRequest(`/api/v1/messages/${messageId}/pin`, {
+        method: "POST",
+        token: activeToken,
+        deviceId,
+        body: { pinned },
+      });
+      const msgs = await loadMessages(userId, conversationId, 150);
+      const target = msgs.find((m) => m.id === messageId);
+      if (target) {
+        const updated = { ...target, isPinned: pinned };
+        await upsertMessage(userId, updated);
+        emitConversationEvent(conversationId, { type: "message_upsert", message: updated });
+      }
+    },
+    [deviceId, userId, emitConversationEvent]
+  );
+
+  const toggleBookmarkMessage = useCallback(
+    async (conversationId: string, messageId: string, bookmarked: boolean) => {
+      const activeToken = tokenRef.current;
+      if (!activeToken || !userId) return;
+      await mobileApiRequest(`/api/v1/messages/${messageId}/bookmark`, {
+        method: "POST",
+        token: activeToken,
+        deviceId,
+        body: { bookmarked },
+      });
+      const msgs = await loadMessages(userId, conversationId, 150);
+      const target = msgs.find((m) => m.id === messageId);
+      if (target) {
+        const updated = { ...target, isBookmarked: bookmarked };
+        await upsertMessage(userId, updated);
+        emitConversationEvent(conversationId, { type: "message_upsert", message: updated });
+      }
+    },
+    [deviceId, userId, emitConversationEvent]
+  );
+
+  const updateConversationPrefs = useCallback(
+    async (
+      conversationId: string,
+      patch: { isPinned?: boolean; isArchived?: boolean; mutedUntil?: string | null }
+    ) => {
+      const activeToken = tokenRef.current;
+      if (!activeToken) return;
+      const res = await mobileApiRequest<{ conversation: ConversationSummary }>(
+        `/api/v1/conversations/${conversationId}/preferences`,
+        {
+          method: "PATCH",
+          token: activeToken,
+          deviceId,
+          body: patch,
+        }
+      );
+      setConversations((prev) =>
+        prev.map((c) => (c.id === conversationId ? res.conversation : c))
+      );
+      void refreshInbox();
+    },
+    [deviceId, refreshInbox]
+  );
+
   const getStorageStats = useCallback(async () => {
     if (!userId) return null;
     return getMobileStorageStats(userId);
@@ -722,6 +939,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       failedOutboxCount,
       syncing,
       refreshInbox,
+      getLocalConversationMessages,
+      getCachedMessagesSync,
+      syncConversationMessages,
       getConversationMessages,
       sendMessage,
       retryMessage,
@@ -730,6 +950,13 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       markConversationRead,
       joinConversation,
       leaveConversation,
+      emitTyping,
+      reactToMessage,
+      editRemoteMessage,
+      togglePinMessage,
+      toggleBookmarkMessage,
+      deleteRemoteMessage,
+      updateConversationPrefs,
       syncNow,
       getStorageStats,
       clearCacheOnly,
@@ -744,6 +971,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       failedOutboxCount,
       syncing,
       refreshInbox,
+      getLocalConversationMessages,
+      getCachedMessagesSync,
+      syncConversationMessages,
       getConversationMessages,
       sendMessage,
       retryMessage,
@@ -752,6 +982,13 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       markConversationRead,
       joinConversation,
       leaveConversation,
+      emitTyping,
+      reactToMessage,
+      editRemoteMessage,
+      togglePinMessage,
+      toggleBookmarkMessage,
+      deleteRemoteMessage,
+      updateConversationPrefs,
       syncNow,
       getStorageStats,
       clearCacheOnly,

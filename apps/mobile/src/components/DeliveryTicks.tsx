@@ -3,14 +3,22 @@ import { StyleSheet, Text, View } from "react-native";
 import { AlertCircle, Check, CheckCheck, Clock, RefreshCw } from "lucide-react-native";
 import type { MessageRecord } from "@nodus/shared-types";
 
-export function DeliveryTicks({ status, color = "rgba(255,255,255,0.85)" }: { status: MessageRecord["deliveryStatus"]; color?: string }) {
+export function DeliveryTicks({
+  status,
+  color = "rgba(255,255,255,0.85)",
+  readColor = "#38bdf8",
+}: {
+  status: MessageRecord["deliveryStatus"];
+  color?: string;
+  readColor?: string;
+}) {
   switch (status) {
     case "saving_local":
     case "saved_local":
     case "waiting_connection":
     case "waiting_nearby":
     case "pending":
-      return <Clock size={12} color="#fde68a" />;
+      return <Clock size={12} color="#f59e0b" />;
     case "syncing":
     case "sending":
     case "sending_direct":
@@ -20,8 +28,8 @@ export function DeliveryTicks({ status, color = "rgba(255,255,255,0.85)" }: { st
     case "waiting_server_sync":
       return (
         <View style={styles.row}>
-          <Check size={13} color="#67e8f9" />
-          <Text style={[styles.micro, { color: "#67e8f9" }]}>Nearby</Text>
+          <Check size={13} color={readColor} />
+          <Text style={[styles.micro, { color: readColor }]}>Nearby</Text>
         </View>
       );
     case "server_stored":
@@ -30,9 +38,9 @@ export function DeliveryTicks({ status, color = "rgba(255,255,255,0.85)" }: { st
     case "delivered":
       return <CheckCheck size={13} color={color} />;
     case "read":
-      return <CheckCheck size={13} color="#67e8f9" />;
+      return <CheckCheck size={13} color={readColor} />;
     case "failed":
-      return <AlertCircle size={13} color="#fca5a5" />;
+      return <AlertCircle size={13} color="#ef4444" />;
   }
 }
 

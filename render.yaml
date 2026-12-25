@@ -55,6 +55,9 @@ services:
       # Free Google Public STUN for 1:1 WebRTC nearby & voice/video calls ($0)
       - key: STUN_URLS
         value: stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302
+      # Optional backend-only Firebase Admin service account JSON for direct FCM v1 push (closed-app notifications)
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
       # Optional free-tier Google AI Studio Gemini key ($0 rate-limited)
       - key: AI_DEFAULT_PROVIDER
         value: gemini

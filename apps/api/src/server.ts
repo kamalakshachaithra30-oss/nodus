@@ -3,6 +3,7 @@ import { createApp } from "./app.js";
 import { createDatabasePool, createRedisClient } from "./config/clients.js";
 import { loadEnv } from "./config/env.js";
 import { createLogger } from "./config/logger.js";
+import { createPushNotifier } from "./lib/push-notifications.js";
 import { createSupabaseTokenVerifier } from "./middleware/auth.js";
 import { AiOrchestrator } from "./modules/ai/ai-providers.js";
 import { SupabaseReleaseStorage } from "./modules/releases/supabase-storage.js";
@@ -43,6 +44,7 @@ async function main() {
   const securityStore = new PostgresSecurityStore(pool);
   const releasesStore = new PostgresReleasesStore(pool);
   const releaseStorage = new SupabaseReleaseStorage(env);
+  const pushNotifier = createPushNotifier(pool, logger, env.FIREBASE_SERVICE_ACCOUNT_JSON);
   const tokenVerifier = createSupabaseTokenVerifier(env);
 
   let realtime: RealtimeHub | null = null;
@@ -62,6 +64,7 @@ async function main() {
     releaseStorage,
     redis,
     tokenVerifier,
+    pushNotifier,
     getRealtime: () => realtime,
   });
   const server = createServer(app);
@@ -75,6 +78,7 @@ async function main() {
     callsStore,
     redis,
     tokenVerifier,
+    pushNotifier,
   });
 
   server.listen(env.PORT, () => {

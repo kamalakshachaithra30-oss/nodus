@@ -17,6 +17,7 @@ import {
   invalidateConversationForUsers,
   RedisCache,
 } from "../../lib/cache.js";
+import type { PushNotifier } from "../../lib/push-notifications.js";
 import { sendSuccess } from "../../lib/http.js";
 import { validate } from "../../middleware/validate.js";
 import type { MessagingStore } from "../../repositories/messaging-store.js";
@@ -28,7 +29,8 @@ export function createMessagesRouter(
   messagingStore: MessagingStore,
   authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>,
   getRealtime: () => RealtimeHub | null,
-  cache: RedisCache = new RedisCache(null)
+  cache: RedisCache = new RedisCache(null),
+  pushNotifier?: PushNotifier
 ) {
   const router = Router();
 
@@ -99,6 +101,21 @@ export function createMessagesRouter(
             conversationId: item.message.conversationId,
             lastMessage: item.message,
           });
+          const pushRecipients = item.memberUserIds.filter((uid) => uid !== req.auth!.userId);
+          if (pushNotifier && pushRecipients.length > 0) {
+            void pushNotifier.getSenderDisplayName(req.auth!.userId).then((senderName) =>
+              pushNotifier.notifyUsers(pushRecipients, {
+                title: senderName,
+                body: item.message.body?.trim() || "New message",
+                channelId: "nodus_messages",
+                data: {
+                  type: "message",
+                  conversationId: item.message.conversationId,
+                  title: senderName,
+                },
+              })
+            );
+          }
         }
         sendSuccess(res, {
           results,

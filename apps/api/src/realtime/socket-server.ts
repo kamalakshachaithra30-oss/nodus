@@ -3,6 +3,7 @@ import { Server, type Socket } from "socket.io";
 import { createAdapter } from "@socket.io/redis-adapter";
 import type { Redis } from "ioredis";
 import { CacheKeys, invalidateConversationForUsers, RedisCache } from "../lib/cache.js";
+import type { PushNotifier } from "../lib/push-notifications.js";
 import { z } from "zod";
 import {
   CALL_SOCKET_EVENTS,
@@ -104,8 +105,9 @@ export function attachSocketServer(deps: {
   callsStore?: CallsStore;
   redis: Redis | null;
   tokenVerifier: TokenVerifier;
+  pushNotifier?: PushNotifier;
 }): RealtimeHub {
-  const { httpServer, env, logger, store, messagingStore, nearbyStore, callsStore, redis, tokenVerifier } = deps;
+  const { httpServer, env, logger, store, messagingStore, nearbyStore, callsStore, redis, tokenVerifier, pushNotifier } = deps;
   const allowedOrigins = getAllowedOrigins(env.WEB_ORIGIN);
   const presence = createInProcessPresenceTracker();
   const msgRateBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -319,6 +321,21 @@ export function attachSocketServer(deps: {
               conversationId,
               lastMessage: result.message,
             });
+            const pushRecipients = result.memberUserIds.filter((uid) => uid !== userId);
+            if (pushNotifier && pushRecipients.length > 0) {
+              void pushNotifier.getSenderDisplayName(userId).then((senderName) =>
+                pushNotifier.notifyUsers(pushRecipients, {
+                  title: senderName,
+                  body: result.message.body?.trim() || "New message",
+                  channelId: "nodus_messages",
+                  data: {
+                    type: "message",
+                    conversationId,
+                    title: senderName,
+                  },
+                })
+              );
+            }
           }
 
           ack?.({

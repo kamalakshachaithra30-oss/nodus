@@ -1,7 +1,7 @@
 import React from "react";
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Alert, Pressable, ScrollView, Share, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
-import { Bluetooth, QrCode, Radio, ShieldCheck, Trash2, Wifi } from "lucide-react-native";
+import { Bluetooth, Network, QrCode, Radio, Share2, ShieldCheck, Trash2, Wifi } from "lucide-react-native";
 import { GlassCard } from "@/components/GlassCard";
 import { GradientScreen } from "@/components/GradientScreen";
 import { useNearby } from "@/context/NearbyContext";
@@ -76,14 +76,24 @@ export default function NearbyTabScreen() {
             </Text>
           </View>
           {identityFingerprint && (
-            <View style={styles.statusRow}>
+            <Pressable
+              onPress={() => void Share.share({ message: `Nodus Nearby safety fingerprint: ${identityFingerprint}` })}
+              style={styles.statusRow}
+            >
               <ShieldCheck size={16} color={tokens.accent.main} />
-              <Text style={[styles.mono, { color: tokens.textMuted }]}>{identityFingerprint}</Text>
-            </View>
+              <Text style={[styles.mono, { color: tokens.textMuted, flex: 1 }]}>{identityFingerprint}</Text>
+              <Share2 size={14} color={tokens.textMuted} />
+            </Pressable>
           )}
           <View style={styles.btnRow}>
             <Pressable onPress={() => void requestPermissions()} style={[styles.smallBtn, { backgroundColor: tokens.accent.main }]}>
               <Text style={styles.smallBtnText}>Grant Permissions</Text>
+            </Pressable>
+            <Pressable onPress={() => router.push("/mesh")} style={[styles.smallBtn, { backgroundColor: "rgba(168,85,247,0.22)" }]}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Network size={13} color="#c084fc" />
+                <Text style={[styles.smallBtnText, { color: "#e9d5ff" }]}>Mesh Relay</Text>
+              </View>
             </Pressable>
             <Pressable onPress={() => void openSettings("bluetooth")} style={[styles.smallBtn, { backgroundColor: tokens.inputBg }]}>
               <Text style={[styles.smallBtnText, { color: tokens.textPrimary }]}>BT Settings</Text>

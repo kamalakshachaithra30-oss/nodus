@@ -20,6 +20,7 @@ import {
 import type { Redis } from "ioredis";
 import type { AppEnv } from "../../config/env.js";
 import { AppError } from "../../lib/errors.js";
+import type { PushNotifier } from "../../lib/push-notifications.js";
 import { sendSuccess } from "../../lib/http.js";
 import { createRateLimiter } from "../../middleware/rateLimit.js";
 import { validate } from "../../middleware/validate.js";
@@ -96,8 +97,9 @@ export function createAdminAppReleasesRouter(deps: {
   releasesStore: ReleasesStore;
   storage: ReleaseStorageAdapter;
   authenticate: ReturnType<typeof import("../../middleware/auth.js").createAuthenticateMiddleware>;
+  pushNotifier?: PushNotifier;
 }) {
-  const { env, store, releasesStore, storage, authenticate } = deps;
+  const { env, store, releasesStore, storage, authenticate, pushNotifier } = deps;
   const router = Router();
   const requireAdmin = createReleaseAdminMiddleware(env, store);
 
@@ -390,6 +392,22 @@ export function createAdminAppReleasesRouter(deps: {
             initialCertConfirmed: Boolean(req.body.confirmInitialCertificate),
           },
         });
+        if (published.channel === "production" && pushNotifier) {
+          const sizeMb = (published.fileSizeBytes / (1024 * 1024)).toFixed(1);
+          void pushNotifier.notifyAllAndroidUsers({
+            title: `Nodus v${published.versionName} Available`,
+            body: published.isMandatory
+              ? `Mandatory update (${sizeMb} MB). Tap to update now.`
+              : `New update ready to download (${sizeMb} MB). Tap to update.`,
+            channelId: "nodus_updates",
+            data: {
+              type: "app_update",
+              releaseId: published.id,
+              versionName: published.versionName,
+              versionCode: String(published.versionCode),
+            },
+          });
+        }
         sendSuccess(res, { release: published });
       } catch (err) {
         next(err);

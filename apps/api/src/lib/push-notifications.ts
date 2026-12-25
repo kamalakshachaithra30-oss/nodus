@@ -1,0 +1,294 @@
+import type pg from "pg";
+import { importPKCS8, SignJWT } from "jose";
+import type { Logger } from "../config/logger.js";
+
+// =============================================================================
+// Unified Push Notification Dispatcher (Closed-App / Killed-App Delivery)
+//
+// Supports BOTH:
+//   1. Direct Firebase Cloud Messaging HTTP v1 API (`provider = 'fcm'`)
+//      when `FIREBASE_SERVICE_ACCOUNT_JSON` is set on Render (no EAS needed!).
+//   2. Expo Push API (`provider = 'expo'`) for Expo push tokens.
+//
+// Zero extra dependencies — uses Node's built-in `fetch` + existing `jose`.
+// Fail-open by design: push errors NEVER block or break message persistence.
+// =============================================================================
+
+const EXPO_PUSH_ENDPOINT = "https://exp.host/--/api/v2/push/send";
+const GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
+const FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging";
+
+export interface PushPayload {
+  title: string;
+  body: string;
+  channelId: "nodus_messages" | "nodus_calls" | "nodus_updates";
+  data: Record<string, string>;
+  sound?: "default" | null;
+}
+
+export interface PushNotifier {
+  notifyUsers(recipientUserIds: string[], payload: PushPayload): Promise<void>;
+  notifyAllAndroidUsers(payload: PushPayload): Promise<void>;
+  getSenderDisplayName(senderUserId: string): Promise<string>;
+}
+
+interface FirebaseServiceAccount {
+  project_id: string;
+  client_email: string;
+  private_key: string;
+}
+
+function parseServiceAccount(raw?: string): FirebaseServiceAccount | null {
+  if (!raw?.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<FirebaseServiceAccount>;
+    if (parsed.project_id && parsed.client_email && parsed.private_key) {
+      return {
+        project_id: parsed.project_id,
+        client_email: parsed.client_email,
+        private_key: parsed.private_key.replace(/\\n/g, "\n"),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function createPushNotifier(
+  pool: pg.Pool | null,
+  logger: Logger,
+  firebaseServiceAccountJson?: string
+): PushNotifier {
+  const sa = parseServiceAccount(firebaseServiceAccountJson);
+  let cachedGoogleToken: { token: string; expiresAtMs: number } | null = null;
+
+  async function getFcmAccessToken(): Promise<string | null> {
+    if (!sa) return null;
+    if (cachedGoogleToken && Date.now() < cachedGoogleToken.expiresAtMs - 60_000) {
+      return cachedGoogleToken.token;
+    }
+    const privateKey = await importPKCS8(sa.private_key, "RS256");
+    const nowSec = Math.floor(Date.now() / 1000);
+    const assertion = await new SignJWT({ scope: FCM_SCOPE })
+      .setProtectedHeader({ alg: "RS256", typ: "JWT" })
+      .setIssuer(sa.client_email)
+      .setSubject(sa.client_email)
+      .setAudience(GOOGLE_TOKEN_ENDPOINT)
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 3600)
+      .sign(privateKey);
+
+    const resp = await fetch(GOOGLE_TOKEN_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${encodeURIComponent(assertion)}`,
+    });
+    if (!resp.ok) {
+      logger.warn({ status: resp.status }, "Failed to exchange Google OAuth2 token for FCM");
+      return null;
+    }
+    const json = (await resp.json()) as { access_token?: string; expires_in?: number };
+    if (!json.access_token) return null;
+    cachedGoogleToken = {
+      token: json.access_token,
+      expiresAtMs: Date.now() + (json.expires_in ?? 3600) * 1000,
+    };
+    return json.access_token;
+  }
+
+  async function sendFcmTokens(
+    rows: Array<{ id: string; token: string }>,
+    payload: PushPayload
+  ): Promise<void> {
+    if (!sa || rows.length === 0) return;
+    const accessToken = await getFcmAccessToken();
+    if (!accessToken) return;
+
+    const url = `https://fcm.googleapis.com/v1/projects/${sa.project_id}/messages:send`;
+    const deadIds: string[] = [];
+
+    await Promise.all(
+      rows.map(async (r) => {
+        try {
+          const resp = await fetch(url, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              message: {
+                token: r.token,
+                notification: {
+                  title: payload.title,
+                  body: payload.body.slice(0, 140),
+                },
+                android: {
+                  priority: "HIGH",
+                  notification: {
+                    channel_id: payload.channelId,
+                    sound: payload.sound === null ? undefined : "default",
+                  },
+                },
+                data: payload.data,
+              },
+            }),
+          });
+          if (!resp.ok) {
+            const errBody = await resp.text().catch(() => "");
+            if (resp.status === 404 || /UNREGISTERED|NOT_FOUND/i.test(errBody)) {
+              deadIds.push(r.id);
+            } else {
+              logger.warn({ status: resp.status }, "FCM v1 send returned non-OK status");
+            }
+          }
+        } catch (err) {
+          logger.warn({ err }, "FCM v1 request error");
+        }
+      })
+    );
+
+    if (deadIds.length > 0 && pool) {
+      await pool
+        .query("UPDATE public.push_tokens SET enabled = false WHERE id = ANY($1::uuid[])", [
+          deadIds,
+        ])
+        .catch(() => {});
+    }
+  }
+
+  async function sendExpoTokens(
+    rows: Array<{ id: string; token: string }>,
+    payload: PushPayload
+  ): Promise<void> {
+    const validRows = rows.filter(
+      (r) => r.token.startsWith("ExponentPushToken[") || r.token.startsWith("ExpoPushToken[")
+    );
+    if (validRows.length === 0) return;
+
+    const messages = validRows.map((r) => ({
+      to: r.token,
+      title: payload.title,
+      body: payload.body.slice(0, 140),
+      sound: payload.sound === undefined ? "default" : payload.sound,
+      priority: "high",
+      channelId: payload.channelId,
+      data: payload.data,
+    }));
+
+    for (let i = 0; i < messages.length; i += 100) {
+      const chunk = messages.slice(i, i + 100);
+      const chunkRows = validRows.slice(i, i + 100);
+      const resp = await fetch(EXPO_PUSH_ENDPOINT, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Accept-Encoding": "gzip, deflate",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(chunk),
+      });
+      if (!resp.ok) {
+        logger.warn({ status: resp.status }, "Expo push send returned non-OK status");
+        continue;
+      }
+      const json = (await resp.json().catch(() => null)) as {
+        data?: Array<{ status?: string; details?: { error?: string } }>;
+      } | null;
+      if (!json?.data || !pool) continue;
+
+      const deadIds: string[] = [];
+      json.data.forEach((ticket, idx) => {
+        if (ticket?.status === "error" && ticket.details?.error === "DeviceNotRegistered") {
+          const id = chunkRows[idx]?.id;
+          if (id) deadIds.push(id);
+        }
+      });
+      if (deadIds.length > 0) {
+        await pool
+          .query("UPDATE public.push_tokens SET enabled = false WHERE id = ANY($1::uuid[])", [
+            deadIds,
+          ])
+          .catch(() => {});
+      }
+    }
+  }
+
+  async function dispatchRows(
+    rows: Array<{ id: string; provider: string; token: string }>,
+    payload: PushPayload
+  ): Promise<void> {
+    const fcmRows = rows
+      .filter((r) => r.provider === "fcm" && r.token.length > 10)
+      .map((r) => ({ id: String(r.id), token: String(r.token) }));
+    const expoRows = rows
+      .filter((r) => r.provider === "expo")
+      .map((r) => ({ id: String(r.id), token: String(r.token) }));
+
+    await Promise.all([sendFcmTokens(fcmRows, payload), sendExpoTokens(expoRows, payload)]);
+  }
+
+  return {
+    async getSenderDisplayName(senderUserId: string): Promise<string> {
+      if (!pool) return "New message";
+      try {
+        const res = await pool.query(
+          "SELECT display_name, username FROM public.profiles WHERE id = $1 LIMIT 1",
+          [senderUserId]
+        );
+        const row = res.rows[0];
+        if (!row) return "New message";
+        return String(row.display_name || (row.username ? `@${row.username}` : "New message"));
+      } catch {
+        return "New message";
+      }
+    },
+
+    async notifyUsers(recipientUserIds: string[], payload: PushPayload): Promise<void> {
+      const uniqueIds = [...new Set(recipientUserIds.filter(Boolean))];
+      if (!pool || uniqueIds.length === 0) return;
+
+      try {
+        const res = await pool.query(
+          `SELECT id, provider, token FROM public.push_tokens
+           WHERE user_id = ANY($1::uuid[]) AND provider IN ('fcm', 'expo') AND enabled = true`,
+          [uniqueIds]
+        );
+        await dispatchRows(
+          res.rows.map((r) => ({
+            id: String(r.id),
+            provider: String(r.provider),
+            token: String(r.token),
+          })),
+          payload
+        );
+      } catch (err) {
+        logger.warn({ err }, "Failed to dispatch push notification");
+      }
+    },
+
+    async notifyAllAndroidUsers(payload: PushPayload): Promise<void> {
+      if (!pool) return;
+      try {
+        const res = await pool.query(
+          `SELECT pt.id, pt.provider, pt.token
+           FROM public.push_tokens pt
+           JOIN public.devices d ON d.id = pt.device_id
+           WHERE pt.provider IN ('fcm', 'expo') AND pt.enabled = true
+             AND d.platform = 'android' AND d.revoked_at IS NULL`
+        );
+        await dispatchRows(
+          res.rows.map((r) => ({
+            id: String(r.id),
+            provider: String(r.provider),
+            token: String(r.token),
+          })),
+          payload
+        );
+      } catch (err) {
+        logger.warn({ err }, "Failed to broadcast Android update push notification");
+      }
+    },
+  };
+}

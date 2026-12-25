@@ -27,6 +27,8 @@ function RootNavigator() {
         });
       } else if (data?.type === "call_invite") {
         router.push("/call");
+      } else if (data?.type === "app_update") {
+        router.push("/(tabs)/settings");
       }
     });
     return () => sub.remove();
@@ -44,6 +46,11 @@ function RootNavigator() {
         <Stack.Screen name="pairing" options={{ presentation: "modal" }} />
         <Stack.Screen name="profile" options={{ presentation: "card" }} />
         <Stack.Screen name="notifications" options={{ presentation: "card" }} />
+        <Stack.Screen name="groups" options={{ presentation: "card" }} />
+        <Stack.Screen name="bookmarks" options={{ presentation: "card" }} />
+        <Stack.Screen name="ai" options={{ presentation: "card" }} />
+        <Stack.Screen name="mesh" options={{ presentation: "card" }} />
+        <Stack.Screen name="security" options={{ presentation: "card" }} />
       </Stack>
       <AppUpdateBanner />
     </>

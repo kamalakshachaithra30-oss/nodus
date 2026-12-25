@@ -4,16 +4,20 @@ import { useRouter } from "expo-router";
 import {
   AlertCircle,
   Bell,
+  Bookmark,
   Database,
   Download,
   LogOut,
   Moon,
+  Network,
   Phone,
   RefreshCw,
   Shield,
+  Sparkles,
   Sun,
   Trash2,
   User,
+  UsersRound,
 } from "lucide-react-native";
 import type { AccentColor, AndroidUpdateCheckResponse } from "@nodus/shared-types";
 import { GlassCard } from "@/components/GlassCard";
@@ -26,6 +30,7 @@ import {
   downloadVerifyAndInstallApk,
   getInstalledAndroidVersion,
 } from "@/lib/app-updater";
+import { sendTestLocalNotification } from "@/lib/notifications";
 import type { MobileStorageStats } from "@/lib/db/sqlite";
 import { ACCENT_PALETTES } from "@/lib/theme";
 
@@ -285,6 +290,41 @@ export default function SettingsTabScreen() {
 
         <GlassCard>
           <Pressable
+            onPress={() => router.push("/groups")}
+            style={[styles.row, { marginBottom: 14 }]}
+          >
+            <UsersRound size={18} color="#8b5cf6" />
+            <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Groups &amp; Communities</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => router.push("/bookmarks")}
+            style={[styles.row, { marginBottom: 14 }]}
+          >
+            <Bookmark size={18} color={tokens.accent.main} />
+            <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Saved Messages</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => router.push("/ai")}
+            style={[styles.row, { marginBottom: 14 }]}
+          >
+            <Sparkles size={18} color="#f59e0b" />
+            <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>AI Assistant</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => router.push("/mesh")}
+            style={[styles.row, { marginBottom: 14 }]}
+          >
+            <Network size={18} color="#a855f7" />
+            <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Mesh Relay Network</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => router.push("/security")}
+            style={[styles.row, { marginBottom: 14 }]}
+          >
+            <Shield size={18} color="#10b981" />
+            <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Trust &amp; Security</Text>
+          </Pressable>
+          <Pressable
             onPress={() => router.push("/calls")}
             style={[styles.row, { marginBottom: 14 }]}
           >
@@ -297,6 +337,17 @@ export default function SettingsTabScreen() {
           >
             <Bell size={18} color={tokens.accent.main} />
             <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Notifications</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              void sendTestLocalNotification().then((ok) => {
+                if (!ok) Alert.alert("Permission required", "Enable notifications for Nodus in Android Settings.");
+              });
+            }}
+            style={[styles.row, { marginBottom: 14 }]}
+          >
+            <Bell size={18} color={tokens.success} />
+            <Text style={[styles.rowTitle, { color: tokens.textPrimary }]}>Send Test Notification</Text>
           </Pressable>
           <View style={styles.row}>
             <Shield size={18} color={tokens.success} />
