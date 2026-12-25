@@ -27,6 +27,7 @@ import {
   collectStorageStats,
   getOfflineDb,
   isQuotaExceededError,
+  pruneLocalCache,
   type StorageStats,
 } from "./db";
 import {
@@ -160,14 +161,27 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
 
       setSyncing(true);
       try {
-        const reachable = await probeServerHealth(API_URL);
-        setServerReachable(reachable);
-        if (!reachable) {
-          void registerBackgroundSyncIfSupported();
-          return null;
+        // Don't let a transient health-probe blip block explicit/forced sends:
+        // attempt the idempotent /messages/sync directly when forceRetry is true.
+        if (!forceRetry) {
+          const reachable = await probeServerHealth(API_URL);
+          setServerReachable(reachable);
+          if (!reachable) {
+            void registerBackgroundSyncIfSupported();
+            return null;
+          }
         }
         const summary = await engineRef.current.flush(ownerUserId, { forceRetry });
+        const reached =
+          !summary || summary.stored > 0 || summary.duplicates > 0 || summary.attempted === 0;
+        if (reached) {
+          setServerReachable(true);
+        }
         await engineRef.current.pullIncrementalDelta(ownerUserId).catch(() => 0);
+        const db = getOfflineDb();
+        if (db) {
+          void pruneLocalCache(db, ownerUserId).catch(() => {});
+        }
         await refreshCounts();
         return summary;
       } catch {

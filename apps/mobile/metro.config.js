@@ -10,6 +10,7 @@ config.resolver.nodeModulesPaths = [
   path.resolve(projectRoot, "node_modules"),
   path.resolve(monorepoRoot, "node_modules"),
 ];
-config.resolver.disableHierarchicalLookup = true;
+// Allow Metro to resolve transitive dependencies inside pnpm's virtual store (.pnpm)
+config.resolver.disableHierarchicalLookup = false;
 
 module.exports = config;

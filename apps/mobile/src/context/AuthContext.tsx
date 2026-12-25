@@ -65,7 +65,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             platform: detectMobilePlatform(),
             appVersion: MOBILE_CONFIG.appVersion,
             capabilities: {
-              webrtc: false,
+              webrtc: true,
               indexeddb: false,
               nearbyNative: true,
               meshRelay: false,

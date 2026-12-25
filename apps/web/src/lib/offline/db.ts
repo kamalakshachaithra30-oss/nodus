@@ -1,6 +1,7 @@
 import Dexie, { type Table } from "dexie";
 import type {
   AttachmentUploadMeta,
+  CallSessionRecord,
   ConversationSummary,
   MessageRecord,
 } from "@nodus/shared-types";
@@ -103,6 +104,11 @@ export interface LocalProfile {
   cachedAt: string;
 }
 
+export interface LocalCallRecord extends CallSessionRecord {
+  ownerUserId: string;
+  cachedAt: string;
+}
+
 export class NodusOfflineDb extends Dexie {
   conversations!: Table<LocalConversation, [string, string]>;
   participants!: Table<LocalParticipant, [string, string, string]>;
@@ -114,6 +120,7 @@ export class NodusOfflineDb extends Dexie {
   failedSync!: Table<FailedSyncRecord, [string, string]>;
   attachments!: Table<LocalAttachment, [string, string]>;
   profiles!: Table<LocalProfile, [string, string]>;
+  callHistory!: Table<LocalCallRecord, [string, string]>;
 
   constructor(name: string = "nodus_offline_v1") {
     super(name);
@@ -133,6 +140,26 @@ export class NodusOfflineDb extends Dexie {
       attachments:
         "[ownerUserId+id], ownerUserId, conversationId, messageClientId, uploadStatus",
       profiles: "[ownerUserId+id], ownerUserId, username",
+    });
+    // Non-destructive v2 upgrade: add user-scoped local call history cache
+    this.version(2).stores({
+      conversations:
+        "[ownerUserId+id], ownerUserId, lastMessageAt, isArchived",
+      participants:
+        "[ownerUserId+conversationId+userId], ownerUserId, conversationId",
+      messages:
+        "[ownerUserId+conversationId+clientMsgId], ownerUserId, id, conversationId, senderId, clientCreatedAt, deliveryStatus, serverSeq",
+      outbox:
+        "[ownerUserId+clientMsgId], ownerUserId, conversationId, status, nextRetryAt, createdAt, seq",
+      drafts: "[ownerUserId+conversationId], ownerUserId, updatedAt",
+      preferences: "[ownerUserId+key], ownerUserId",
+      syncCheckpoints: "[ownerUserId+scope], ownerUserId",
+      failedSync: "[ownerUserId+id], ownerUserId, clientMsgId, conversationId, failedAt",
+      attachments:
+        "[ownerUserId+id], ownerUserId, conversationId, messageClientId, uploadStatus",
+      profiles: "[ownerUserId+id], ownerUserId, username",
+      callHistory:
+        "[ownerUserId+id], ownerUserId, conversationId, startedAt",
     });
   }
 }
@@ -234,7 +261,7 @@ export async function clearSafeLocalCache(
 ): Promise<void> {
   await db.transaction(
     "rw",
-    [db.messages, db.conversations, db.participants, db.profiles, db.attachments, db.syncCheckpoints],
+    [db.messages, db.conversations, db.participants, db.profiles, db.attachments, db.syncCheckpoints, db.callHistory],
     async () => {
       // Preserve any message that is still local-only / pending sync!
       const localOnly = await db.messages
@@ -255,6 +282,84 @@ export async function clearSafeLocalCache(
         .filter((a) => a.uploadStatus === "uploaded")
         .delete();
       await db.syncCheckpoints.where("ownerUserId").equals(ownerUserId).delete();
+      await db.callHistory.where("ownerUserId").equals(ownerUserId).delete();
     }
+  );
+}
+
+/**
+ * Keeps browser IndexedDB cache bounded without ever evicting unsynced
+ * local-only outgoing messages.
+ */
+export async function pruneLocalCache(
+  db: NodusOfflineDb,
+  ownerUserId: string,
+  options: { maxSyncedMessages?: number; maxCallRecords?: number } = {}
+): Promise<{ prunedMessages: number; prunedCalls: number }> {
+  const maxMsgs = options.maxSyncedMessages ?? 2500;
+  const maxCalls = options.maxCallRecords ?? 200;
+  let prunedMessages = 0;
+  let prunedCalls = 0;
+
+  await db.transaction("rw", [db.messages, db.callHistory], async () => {
+    const synced = await db.messages
+      .where("ownerUserId")
+      .equals(ownerUserId)
+      .filter((m) => !m.isLocalOnly)
+      .toArray();
+    if (synced.length > maxMsgs) {
+      synced.sort(
+        (a, b) =>
+          new Date(a.clientCreatedAt).getTime() - new Date(b.clientCreatedAt).getTime()
+      );
+      const toDelete = synced.slice(0, synced.length - maxMsgs);
+      await db.messages.bulkDelete(
+        toDelete.map((m) => [ownerUserId, m.conversationId, m.clientMsgId] as [string, string, string])
+      );
+      prunedMessages = toDelete.length;
+    }
+
+    const calls = await db.callHistory
+      .where("ownerUserId")
+      .equals(ownerUserId)
+      .toArray();
+    if (calls.length > maxCalls) {
+      calls.sort(
+        (a, b) => new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime()
+      );
+      const toDelete = calls.slice(0, calls.length - maxCalls);
+      await db.callHistory.bulkDelete(
+        toDelete.map((c) => [ownerUserId, c.id] as [string, string])
+      );
+      prunedCalls = toDelete.length;
+    }
+  });
+
+  return { prunedMessages, prunedCalls };
+}
+
+export async function cacheCallHistory(
+  db: NodusOfflineDb,
+  ownerUserId: string,
+  calls: CallSessionRecord[]
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  await db.callHistory.bulkPut(
+    calls.map((c) => ({ ...c, ownerUserId, cachedAt: nowIso }))
+  );
+}
+
+export async function loadCachedCallHistory(
+  db: NodusOfflineDb,
+  ownerUserId: string,
+  conversationId?: string
+): Promise<LocalCallRecord[]> {
+  const rows = await db.callHistory
+    .where("ownerUserId")
+    .equals(ownerUserId)
+    .filter((c) => (!conversationId ? true : c.conversationId === conversationId))
+    .toArray();
+  return rows.sort(
+    (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
   );
 }

@@ -1,5 +1,7 @@
 import * as SQLite from "expo-sqlite";
 import type {
+  CallSessionRecord,
+  ContactRecord,
   ConversationSummary,
   MessageRecord,
   OriginTransport,
@@ -20,7 +22,7 @@ import type {
 // =============================================================================
 
 const DB_NAME = "nodus_mobile_v1.db";
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 let dbInstance: SQLite.SQLiteDatabase | null = null;
 
@@ -156,6 +158,40 @@ async function migrateDatabase(db: SQLite.SQLiteDatabase): Promise<void> {
         PRIMARY KEY (owner_user_id, id)
       );
 
+      PRAGMA user_version = 1;
+    `);
+  }
+
+  if (current < 2) {
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS profiles (
+        owner_user_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        username TEXT NOT NULL,
+        json_data TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (owner_user_id, id)
+      );
+
+      CREATE TABLE IF NOT EXISTS call_history (
+        owner_user_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        json_data TEXT NOT NULL,
+        PRIMARY KEY (owner_user_id, id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_mob_calls_time
+        ON call_history (owner_user_id, started_at DESC);
+
+      CREATE TABLE IF NOT EXISTS cache_meta (
+        owner_user_id TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (owner_user_id, key)
+      );
+
       PRAGMA user_version = ${SCHEMA_VERSION};
     `);
   }
@@ -191,6 +227,97 @@ export async function loadConversations(ownerUserId: string): Promise<Conversati
     [ownerUserId]
   );
   return rows.map((r) => JSON.parse(r.json_data) as ConversationSummary);
+}
+
+export async function clearConversationUnread(
+  ownerUserId: string,
+  conversationId: string
+): Promise<void> {
+  const db = await getMobileDb();
+  const row = await db.getFirstAsync<{ json_data: string }>(
+    `SELECT json_data FROM conversations WHERE owner_user_id = ? AND id = ?`,
+    [ownerUserId, conversationId]
+  );
+  if (!row) return;
+  const conv = JSON.parse(row.json_data) as ConversationSummary;
+  if (conv.unreadCount === 0 && !conv.isMarkedUnread) return;
+  const updated: ConversationSummary = {
+    ...conv,
+    unreadCount: 0,
+    isMarkedUnread: false,
+  };
+  await db.runAsync(
+    `UPDATE conversations SET json_data = ?, updated_at = ?
+     WHERE owner_user_id = ? AND id = ?`,
+    [JSON.stringify(updated), Date.now(), ownerUserId, conversationId]
+  );
+}
+
+export async function updateConversationPeerPresence(
+  ownerUserId: string,
+  peerUserId: string,
+  isOnline: boolean,
+  lastSeenAt?: string | null
+): Promise<void> {
+  const db = await getMobileDb();
+  const rows = await db.getAllAsync<{ id: string; json_data: string }>(
+    `SELECT id, json_data FROM conversations WHERE owner_user_id = ?`,
+    [ownerUserId]
+  );
+  await db.withTransactionAsync(async () => {
+    for (const r of rows) {
+      const conv = JSON.parse(r.json_data) as ConversationSummary;
+      if (conv.peer?.id !== peerUserId) continue;
+      const updated: ConversationSummary = {
+        ...conv,
+        peer: {
+          ...conv.peer,
+          isOnline,
+          lastSeenAt: lastSeenAt !== undefined ? lastSeenAt : conv.peer.lastSeenAt,
+        },
+      };
+      await db.runAsync(
+        `UPDATE conversations SET json_data = ?, updated_at = ?
+         WHERE owner_user_id = ? AND id = ?`,
+        [JSON.stringify(updated), Date.now(), ownerUserId, r.id]
+      );
+    }
+  });
+}
+
+export async function getCachedPeerDisplayName(
+  ownerUserId: string,
+  peerUserId: string
+): Promise<string | null> {
+  const db = await getMobileDb();
+  const prof = await db.getFirstAsync<{ json_data: string }>(
+    `SELECT json_data FROM profiles WHERE owner_user_id = ? AND id = ?`,
+    [ownerUserId, peerUserId]
+  );
+  if (prof) {
+    try {
+      const parsed = JSON.parse(prof.json_data) as { displayName?: string; username?: string };
+      if (parsed.displayName) return parsed.displayName;
+      if (parsed.username) return `@${parsed.username}`;
+    } catch {
+      // fall through
+    }
+  }
+  const convs = await db.getAllAsync<{ json_data: string }>(
+    `SELECT json_data FROM conversations WHERE owner_user_id = ?`,
+    [ownerUserId]
+  );
+  for (const r of convs) {
+    try {
+      const c = JSON.parse(r.json_data) as ConversationSummary;
+      if (c.peer?.id === peerUserId && c.peer.displayName) {
+        return c.peer.displayName;
+      }
+    } catch {
+      // ignore malformed row
+    }
+  }
+  return null;
 }
 
 /**
@@ -231,10 +358,19 @@ export async function upsertMessage(
     );
     if (existing) {
       duplicate = true;
+      const oldMsg = JSON.parse(existing.json_data) as MessageRecord;
       const oldRank = STATUS_RANK[existing.delivery_status] ?? 0;
       const newRank = STATUS_RANK[message.deliveryStatus] ?? 0;
+      // Preserve body & metadata when receiving a sparse transport ACK update
       const merged: MessageRecord = {
+        ...oldMsg,
         ...message,
+        body:
+          message.deletedForAllAt
+            ? null
+            : message.body !== null && message.body !== undefined
+              ? message.body
+              : oldMsg.body,
         deliveryStatus:
           newRank >= oldRank
             ? message.deliveryStatus
@@ -276,9 +412,130 @@ export async function upsertMessage(
         ]
       );
     }
+
+    // Keep cached conversation preview & ordering up-to-date offline
+    const convRow = await db.getFirstAsync<{ json_data: string; last_message_at: string }>(
+      `SELECT json_data, last_message_at FROM conversations
+       WHERE owner_user_id = ? AND id = ?`,
+      [ownerUserId, message.conversationId]
+    );
+    if (convRow) {
+      const conv = JSON.parse(convRow.json_data) as ConversationSummary;
+      const prevTs = new Date(convRow.last_message_at).getTime();
+      const nextTs = new Date(message.clientCreatedAt).getTime();
+      if (nextTs >= prevTs || conv.lastMessage?.id === message.clientMsgId || conv.lastMessage?.id === message.id) {
+        const updatedConv: ConversationSummary = {
+          ...conv,
+          lastMessageAt: nextTs >= prevTs ? message.clientCreatedAt : conv.lastMessageAt,
+          lastMessage: {
+            id: message.id,
+            senderId: message.senderId,
+            body: message.deletedForAllAt ? null : message.body ?? conv.lastMessage?.body ?? null,
+            messageType: message.messageType,
+            deletedForAllAt: message.deletedForAllAt,
+            createdAt: message.createdAt,
+            deliveryStatus: message.deliveryStatus,
+          },
+        };
+        await db.runAsync(
+          `UPDATE conversations SET json_data = ?, last_message_at = ?, updated_at = ?
+           WHERE owner_user_id = ? AND id = ?`,
+          [JSON.stringify(updatedConv), updatedConv.lastMessageAt, Date.now(), ownerUserId, message.conversationId]
+        );
+      }
+    }
   });
 
   return { duplicate };
+}
+
+/**
+ * Updates only delivery status (and optional failure reason) without ever
+ * overwriting message body or metadata.
+ */
+export async function updateMessageStatus(
+  ownerUserId: string,
+  clientMsgId: string,
+  nextStatus: MessageRecord["deliveryStatus"],
+  failureReason?: string | null
+): Promise<MessageRecord | null> {
+  const db = await getMobileDb();
+  const row = await db.getFirstAsync<{ delivery_status: string; json_data: string }>(
+    `SELECT delivery_status, json_data FROM messages
+     WHERE owner_user_id = ? AND (client_msg_id = ? OR id = ?)`,
+    [ownerUserId, clientMsgId, clientMsgId]
+  );
+  if (!row) return null;
+
+  const existing = JSON.parse(row.json_data) as MessageRecord;
+  const oldRank = STATUS_RANK[row.delivery_status] ?? 0;
+  const newRank = STATUS_RANK[nextStatus] ?? 0;
+  const effectiveStatus =
+    nextStatus === "failed" || newRank >= oldRank ? nextStatus : existing.deliveryStatus;
+
+  const updated: MessageRecord = {
+    ...existing,
+    deliveryStatus: effectiveStatus,
+    failureReason: failureReason !== undefined ? failureReason : existing.failureReason,
+  };
+  await db.runAsync(
+    `UPDATE messages SET delivery_status = ?, json_data = ?
+     WHERE owner_user_id = ? AND client_msg_id = ?`,
+    [effectiveStatus, JSON.stringify(updated), ownerUserId, existing.clientMsgId]
+  );
+  return updated;
+}
+
+export async function searchLocalMessages(
+  ownerUserId: string,
+  query: string,
+  conversationId?: string,
+  limit = 50
+): Promise<MessageRecord[]> {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const db = await getMobileDb();
+  const rows = conversationId
+    ? await db.getAllAsync<{ json_data: string }>(
+        `SELECT json_data FROM messages
+         WHERE owner_user_id = ? AND conversation_id = ?
+         ORDER BY client_created_at DESC
+         LIMIT 500`,
+        [ownerUserId, conversationId]
+      )
+    : await db.getAllAsync<{ json_data: string }>(
+        `SELECT json_data FROM messages
+         WHERE owner_user_id = ?
+         ORDER BY client_created_at DESC
+         LIMIT 500`,
+        [ownerUserId]
+      );
+  const matches: MessageRecord[] = [];
+  for (const r of rows) {
+    const m = JSON.parse(r.json_data) as MessageRecord;
+    if (!m.deletedForAllAt && (m.body ?? "").toLowerCase().includes(q)) {
+      matches.push(m);
+      if (matches.length >= limit) break;
+    }
+  }
+  return matches;
+}
+
+export async function deleteLocalMessage(
+  ownerUserId: string,
+  clientMsgId: string
+): Promise<void> {
+  const db = await getMobileDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `DELETE FROM messages WHERE owner_user_id = ? AND (client_msg_id = ? OR id = ?)`,
+      [ownerUserId, clientMsgId, clientMsgId]
+    );
+    await db.runAsync(
+      `DELETE FROM outbox WHERE owner_user_id = ? AND client_msg_id = ?`,
+      [ownerUserId, clientMsgId]
+    );
+  });
 }
 
 export async function loadMessages(
@@ -332,7 +589,7 @@ export async function getDueOutboxItems(ownerUserId: string, nowMs = Date.now())
     last_error: string | null;
   }>(
     `SELECT * FROM outbox
-     WHERE owner_user_id = ? AND status = 'queued' AND next_retry_at_ms <= ?
+     WHERE owner_user_id = ? AND status IN ('queued', 'syncing') AND next_retry_at_ms <= ?
      ORDER BY client_created_at ASC
      LIMIT 50`,
     [ownerUserId, nowMs]
@@ -359,6 +616,41 @@ export async function getPendingOutboxCount(ownerUserId: string): Promise<number
     [ownerUserId]
   );
   return row?.c ?? 0;
+}
+
+export async function getFailedOutboxCount(ownerUserId: string): Promise<number> {
+  const db = await getMobileDb();
+  const row = await db.getFirstAsync<{ c: number }>(
+    `SELECT COUNT(*) AS c FROM outbox WHERE owner_user_id = ? AND status = 'failed_permanent'`,
+    [ownerUserId]
+  );
+  return row?.c ?? 0;
+}
+
+export async function retryOutboxItem(ownerUserId: string, clientMsgId: string): Promise<void> {
+  const db = await getMobileDb();
+  await db.runAsync(
+    `UPDATE outbox SET status = 'queued', attempt_count = 0, next_retry_at_ms = 0, last_error = NULL
+     WHERE owner_user_id = ? AND client_msg_id = ?`,
+    [ownerUserId, clientMsgId]
+  );
+  await updateMessageStatus(ownerUserId, clientMsgId, "waiting_connection", null);
+}
+
+export async function retryAllFailedOutbox(ownerUserId: string): Promise<void> {
+  const db = await getMobileDb();
+  const rows = await db.getAllAsync<{ client_msg_id: string }>(
+    `SELECT client_msg_id FROM outbox WHERE owner_user_id = ? AND status = 'failed_permanent'`,
+    [ownerUserId]
+  );
+  await db.runAsync(
+    `UPDATE outbox SET status = 'queued', attempt_count = 0, next_retry_at_ms = 0, last_error = NULL
+     WHERE owner_user_id = ? AND status = 'failed_permanent'`,
+    [ownerUserId]
+  );
+  for (const r of rows) {
+    await updateMessageStatus(ownerUserId, r.client_msg_id, "waiting_connection", null);
+  }
 }
 
 export async function removeOutboxItem(ownerUserId: string, clientMsgId: string): Promise<void> {
@@ -445,6 +737,172 @@ export async function savePairedDevices(ownerUserId: string, items: PairedDevice
   });
 }
 
+export async function cacheContacts(ownerUserId: string, items: ContactRecord[]): Promise<void> {
+  const db = await getMobileDb();
+  const now = Date.now();
+  await db.withTransactionAsync(async () => {
+    for (const item of items) {
+      await db.runAsync(
+        `INSERT INTO contacts (owner_user_id, id, json_data, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (owner_user_id, id) DO UPDATE SET
+           json_data = excluded.json_data, updated_at = excluded.updated_at`,
+        [ownerUserId, item.id, JSON.stringify(item), now]
+      );
+      await db.runAsync(
+        `INSERT INTO profiles (owner_user_id, id, username, json_data, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (owner_user_id, id) DO UPDATE SET
+           username = excluded.username, json_data = excluded.json_data, updated_at = excluded.updated_at`,
+        [ownerUserId, item.peer.id, item.peer.username, JSON.stringify(item.peer), now]
+      );
+    }
+  });
+}
+
+export async function loadCachedContacts(ownerUserId: string): Promise<ContactRecord[]> {
+  const db = await getMobileDb();
+  const rows = await db.getAllAsync<{ json_data: string }>(
+    `SELECT json_data FROM contacts WHERE owner_user_id = ? ORDER BY updated_at DESC`,
+    [ownerUserId]
+  );
+  return rows.map((r) => JSON.parse(r.json_data) as ContactRecord);
+}
+
+export async function cacheCallHistory(ownerUserId: string, calls: CallSessionRecord[]): Promise<void> {
+  const db = await getMobileDb();
+  await db.withTransactionAsync(async () => {
+    for (const c of calls) {
+      await db.runAsync(
+        `INSERT INTO call_history (owner_user_id, id, conversation_id, started_at, json_data)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (owner_user_id, id) DO UPDATE SET json_data = excluded.json_data`,
+        [ownerUserId, c.id, c.conversationId, c.startedAt, JSON.stringify(c)]
+      );
+    }
+  });
+}
+
+export async function loadCachedCallHistory(
+  ownerUserId: string,
+  conversationId?: string
+): Promise<CallSessionRecord[]> {
+  const db = await getMobileDb();
+  const rows = conversationId
+    ? await db.getAllAsync<{ json_data: string }>(
+        `SELECT json_data FROM call_history
+         WHERE owner_user_id = ? AND conversation_id = ?
+         ORDER BY started_at DESC LIMIT 100`,
+        [ownerUserId, conversationId]
+      )
+    : await db.getAllAsync<{ json_data: string }>(
+        `SELECT json_data FROM call_history
+         WHERE owner_user_id = ?
+         ORDER BY started_at DESC LIMIT 100`,
+        [ownerUserId]
+      );
+  return rows.map((r) => JSON.parse(r.json_data) as CallSessionRecord);
+}
+
+export interface MobileStorageStats {
+  cachedConversations: number;
+  cachedMessages: number;
+  cachedContacts: number;
+  cachedCalls: number;
+  pendingOutbox: number;
+  failedOutbox: number;
+  lastSyncedAt: string | null;
+}
+
+export async function getMobileStorageStats(ownerUserId: string): Promise<MobileStorageStats> {
+  const db = await getMobileDb();
+  const [convs, msgs, contacts, calls, pending, failed, lastSync] = await Promise.all([
+    db.getFirstAsync<{ c: number }>(`SELECT COUNT(*) AS c FROM conversations WHERE owner_user_id = ?`, [ownerUserId]),
+    db.getFirstAsync<{ c: number }>(`SELECT COUNT(*) AS c FROM messages WHERE owner_user_id = ?`, [ownerUserId]),
+    db.getFirstAsync<{ c: number }>(`SELECT COUNT(*) AS c FROM contacts WHERE owner_user_id = ?`, [ownerUserId]),
+    db.getFirstAsync<{ c: number }>(`SELECT COUNT(*) AS c FROM call_history WHERE owner_user_id = ?`, [ownerUserId]),
+    db.getFirstAsync<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox WHERE owner_user_id = ? AND status != 'failed_permanent'`, [ownerUserId]),
+    db.getFirstAsync<{ c: number }>(`SELECT COUNT(*) AS c FROM outbox WHERE owner_user_id = ? AND status = 'failed_permanent'`, [ownerUserId]),
+    db.getFirstAsync<{ value: string }>(`SELECT value FROM cache_meta WHERE owner_user_id = ? AND key = 'last_synced_at'`, [ownerUserId]),
+  ]);
+  return {
+    cachedConversations: convs?.c ?? 0,
+    cachedMessages: msgs?.c ?? 0,
+    cachedContacts: contacts?.c ?? 0,
+    cachedCalls: calls?.c ?? 0,
+    pendingOutbox: pending?.c ?? 0,
+    failedOutbox: failed?.c ?? 0,
+    lastSyncedAt: lastSync?.value ?? null,
+  };
+}
+
+export async function setLastSyncedAt(ownerUserId: string, iso: string): Promise<void> {
+  const db = await getMobileDb();
+  await db.runAsync(
+    `INSERT INTO cache_meta (owner_user_id, key, value, updated_at)
+     VALUES (?, 'last_synced_at', ?, ?)
+     ON CONFLICT (owner_user_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    [ownerUserId, iso, Date.now()]
+  );
+}
+
+/**
+ * Clears ONLY disposable cached records while strictly preserving every pending
+ * or failed outgoing message in `outbox` and all unsent local `messages` + `drafts`.
+ */
+export async function clearDisposableCache(ownerUserId: string): Promise<void> {
+  const db = await getMobileDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `DELETE FROM messages
+       WHERE owner_user_id = ?
+         AND client_msg_id NOT IN (SELECT client_msg_id FROM outbox WHERE owner_user_id = ?)`,
+      [ownerUserId, ownerUserId]
+    );
+    await db.runAsync(`DELETE FROM contacts WHERE owner_user_id = ?`, [ownerUserId]);
+    await db.runAsync(`DELETE FROM profiles WHERE owner_user_id = ?`, [ownerUserId]);
+    await db.runAsync(`DELETE FROM call_history WHERE owner_user_id = ?`, [ownerUserId]);
+    await db.runAsync(`DELETE FROM sync_checkpoints WHERE owner_user_id = ?`, [ownerUserId]);
+    await db.runAsync(`DELETE FROM cache_meta WHERE owner_user_id = ?`, [ownerUserId]);
+  });
+}
+
+/**
+ * Bounds local SQLite cache size without ever evicting pending/failed outbox items.
+ */
+export async function pruneDisposableCache(
+  ownerUserId: string,
+  maxMessages = 3000,
+  maxCalls = 200
+): Promise<void> {
+  const db = await getMobileDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(
+      `DELETE FROM messages
+       WHERE owner_user_id = ?
+         AND client_msg_id NOT IN (SELECT client_msg_id FROM outbox WHERE owner_user_id = ?)
+         AND client_msg_id NOT IN (
+           SELECT client_msg_id FROM messages
+           WHERE owner_user_id = ?
+           ORDER BY client_created_at DESC
+           LIMIT ?
+         )`,
+      [ownerUserId, ownerUserId, ownerUserId, maxMessages]
+    );
+    await db.runAsync(
+      `DELETE FROM call_history
+       WHERE owner_user_id = ?
+         AND id NOT IN (
+           SELECT id FROM call_history
+           WHERE owner_user_id = ?
+           ORDER BY started_at DESC
+           LIMIT ?
+         )`,
+      [ownerUserId, ownerUserId, maxCalls]
+    );
+  });
+}
+
 export async function clearUserScope(ownerUserId: string): Promise<void> {
   const db = await getMobileDb();
   await db.withTransactionAsync(async () => {
@@ -458,6 +916,9 @@ export async function clearUserScope(ownerUserId: string): Promise<void> {
       "receipts",
       "attachments",
       "contacts",
+      "profiles",
+      "call_history",
+      "cache_meta",
     ]) {
       await db.runAsync(`DELETE FROM ${table} WHERE owner_user_id = ?`, [ownerUserId]);
     }

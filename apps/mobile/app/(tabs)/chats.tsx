@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from "react";
 import { FlatList, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
-import { Search } from "lucide-react-native";
+import { RefreshCw, Search, WifiOff } from "lucide-react-native";
+import { DeliveryTicks } from "@/components/DeliveryTicks";
 import { GlassCard } from "@/components/GlassCard";
 import { GradientScreen } from "@/components/GradientScreen";
 import { useChat } from "@/context/ChatContext";
@@ -9,7 +10,16 @@ import { useTheme } from "@/context/ThemeContext";
 
 export default function ChatsTabScreen() {
   const router = useRouter();
-  const { conversations, syncing, refreshInbox, syncNow } = useChat();
+  const {
+    conversations,
+    typingByConversation,
+    syncing,
+    socketConnected,
+    pendingOutboxCount,
+    failedOutboxCount,
+    refreshInbox,
+    syncNow,
+  } = useChat();
   const { tokens } = useTheme();
   const [query, setQuery] = useState("");
 
@@ -37,6 +47,29 @@ export default function ChatsTabScreen() {
           />
         </View>
 
+        {(!socketConnected || pendingOutboxCount > 0 || failedOutboxCount > 0) && (
+          <Pressable
+            onPress={() => {
+              void refreshInbox();
+              void syncNow();
+            }}
+            style={[styles.statusBanner, { backgroundColor: "rgba(245,158,11,0.16)", borderColor: tokens.glassBorder }]}
+          >
+            {socketConnected ? (
+              <RefreshCw size={14} color="#fbbf24" />
+            ) : (
+              <WifiOff size={14} color="#fbbf24" />
+            )}
+            <Text style={styles.statusBannerText}>
+              {!socketConnected
+                ? `Offline · Showing cached chats${pendingOutboxCount > 0 ? ` (${pendingOutboxCount} queued)` : ""}`
+                : failedOutboxCount > 0
+                  ? `${failedOutboxCount} failed, ${pendingOutboxCount} pending · Tap to sync`
+                  : `${pendingOutboxCount} pending message(s) · Tap to sync`}
+            </Text>
+          </Pressable>
+        )}
+
         <FlatList
           data={filtered}
           keyExtractor={(item) => item.id}
@@ -60,6 +93,8 @@ export default function ChatsTabScreen() {
           }
           renderItem={({ item }) => {
             const name = item.peer?.displayName ?? item.title ?? "Conversation";
+            const isOnline = Boolean(item.peer?.isOnline);
+            const isTyping = Boolean(typingByConversation[item.id]);
             return (
               <Pressable onPress={() => router.push({ pathname: "/chat/[id]", params: { id: item.id, title: name } })}>
                 <GlassCard padding={14}>
@@ -68,14 +103,39 @@ export default function ChatsTabScreen() {
                       <Text style={[styles.avatarText, { color: tokens.accent.main }]}>
                         {name.slice(0, 2).toUpperCase()}
                       </Text>
+                      {isOnline && (
+                        <View
+                          style={[
+                            styles.onlineDot,
+                            { borderColor: tokens.isDark ? "#0b1120" : "#f8fafc" },
+                          ]}
+                        />
+                      )}
                     </View>
                     <View style={styles.meta}>
-                      <Text style={[styles.convName, { color: tokens.textPrimary }]} numberOfLines={1}>
-                        {name}
-                      </Text>
-                      <Text style={[styles.preview, { color: tokens.textMuted }]} numberOfLines={1}>
-                        {item.lastMessage?.body ?? "No messages yet"}
-                      </Text>
+                      <View style={styles.nameRow}>
+                        <Text style={[styles.convName, { color: tokens.textPrimary }]} numberOfLines={1}>
+                          {name}
+                        </Text>
+                        {isOnline && <Text style={styles.onlineTag}>Online</Text>}
+                      </View>
+                      {isTyping ? (
+                        <Text style={[styles.preview, { color: tokens.accent.main, fontWeight: "600" }]}>
+                          typing...
+                        </Text>
+                      ) : (
+                        <View style={styles.previewRow}>
+                          {item.lastMessage?.deliveryStatus && (
+                            <DeliveryTicks
+                              status={item.lastMessage.deliveryStatus}
+                              color={tokens.textMuted}
+                            />
+                          )}
+                          <Text style={[styles.preview, { color: tokens.textMuted, flex: 1 }]} numberOfLines={1}>
+                            {item.lastMessage?.body ?? "No messages yet"}
+                          </Text>
+                        </View>
+                      )}
                     </View>
                     {item.unreadCount > 0 && (
                       <View style={[styles.badge, { backgroundColor: tokens.accent.main }]}>
@@ -102,9 +162,24 @@ const styles = StyleSheet.create({
   row: { flexDirection: "row", alignItems: "center", gap: 12 },
   avatar: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
   avatarText: { fontWeight: "700", fontSize: 14 },
+  onlineDot: {
+    position: "absolute",
+    right: 0,
+    bottom: 0,
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+    backgroundColor: "#22c55e",
+    borderWidth: 2,
+  },
+  nameRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  onlineTag: { fontSize: 10, fontWeight: "700", color: "#22c55e" },
   meta: { flex: 1, gap: 2 },
-  convName: { fontSize: 15, fontWeight: "700" },
+  convName: { fontSize: 15, fontWeight: "700", flexShrink: 1 },
   preview: { fontSize: 13 },
+  previewRow: { flexDirection: "row", alignItems: "center", gap: 4 },
+  statusBanner: { flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 12, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 8 },
+  statusBannerText: { color: "#fde68a", fontSize: 12, fontWeight: "600", flex: 1 },
   badge: { minWidth: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", paddingHorizontal: 6 },
   badgeText: { color: "#fff", fontSize: 11, fontWeight: "700" },
   empty: { fontSize: 13, textAlign: "center", lineHeight: 20 },

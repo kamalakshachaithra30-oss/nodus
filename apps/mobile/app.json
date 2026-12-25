@@ -20,7 +20,8 @@
         "NSBluetoothPeripheralUsageDescription": "Nodus uses Bluetooth to advertise an anonymous discovery tag when you enable Nearby visibility.",
         "NSLocalNetworkUsageDescription": "Nodus uses Local Network access to connect directly with nearby paired devices over peer-to-peer Wi-Fi without requiring internet.",
         "NSBonjourServices": ["_nodus-nearby._tcp"],
-        "NSCameraUsageDescription": "Nodus uses the camera to scan QR pairing codes for trusted device verification."
+        "NSCameraUsageDescription": "Nodus uses the camera for video calls and scanning QR pairing codes.",
+        "NSMicrophoneUsageDescription": "Nodus uses the microphone for voice and video calls."
       },
       "entitlements": {
         "aps-environment": "development"
@@ -42,13 +43,23 @@
         "android.permission.POST_NOTIFICATIONS",
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
-        "android.permission.CAMERA"
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.WAKE_LOCK"
       ]
     },
     "plugins": [
       "expo-router",
       "expo-secure-store",
       "expo-sqlite",
+      [
+        "@config-plugins/react-native-webrtc",
+        {
+          "cameraPermission": "Allow Nodus to use your camera for video calls and QR pairing.",
+          "microphonePermission": "Allow Nodus to use your microphone for voice and video calls."
+        }
+      ],
       [
         "expo-camera",
         {

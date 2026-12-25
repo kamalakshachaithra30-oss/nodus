@@ -26,6 +26,15 @@ export function createCallsRouter(
   getRealtime: () => RealtimeHub | null
 ) {
   const router = Router();
+  const ringTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const clearRingTimer = (callId: string) => {
+    const t = ringTimers.get(callId);
+    if (t) {
+      clearTimeout(t);
+      ringTimers.delete(callId);
+    }
+  };
 
   router.get("/sfu-status", authenticate, (_req, res) => {
     const livekitUrl = process.env.LIVEKIT_URL ?? null;
@@ -114,10 +123,44 @@ export function createCallsRouter(
           route: req.body.route,
         });
         if (call.peerUserId) {
+          // Resolve peerDisplayName from the RECIPIENT's perspective so callee sees
+          // the caller's real name rather than undefined or their own name.
+          const recipientCall =
+            (await callsStore.getCall(call.id, call.peerUserId).catch(() => null)) ?? call;
           getRealtime()?.emitToUsers([call.peerUserId], CALL_SOCKET_EVENTS.INVITE, {
-            call,
+            call: recipientCall,
             fromUserId: req.auth!.userId,
           });
+
+          // Server-side 45s ring timeout: auto-transition unanswered calls to MISSED
+          const timer = setTimeout(() => {
+            ringTimers.delete(call.id);
+            void callsStore
+              .transitionCallState({
+                callId: call.id,
+                actorUserId: call.initiatorUserId,
+                nextState: "MISSED",
+                endReason: "ring_timeout",
+              })
+              .then(async (missedCall) => {
+                const notify = [missedCall.initiatorUserId, missedCall.peerUserId].filter(
+                  (x): x is string => Boolean(x)
+                );
+                for (const uid of notify) {
+                  const personalized =
+                    (await callsStore.getCall(missedCall.id, uid).catch(() => null)) ?? missedCall;
+                  getRealtime()?.emitToUsers([uid], CALL_SOCKET_EVENTS.TIMEOUT, {
+                    call: personalized,
+                    byUserId: call.initiatorUserId,
+                  });
+                }
+              })
+              .catch(() => {
+                // Already accepted, declined, or ended before timeout fired
+              });
+          }, 45_000);
+          timer.unref?.();
+          ringTimers.set(call.id, timer);
         }
         sendSuccess(res, { call }, 201);
       } catch (err) {
@@ -153,6 +196,7 @@ export function createCallsRouter(
             nextState,
             endReason: req.body?.reason,
           });
+          clearRingTimer(call.id);
           const notify = [call.initiatorUserId, call.peerUserId].filter(
             (x): x is string => Boolean(x && x !== req.auth!.userId)
           );

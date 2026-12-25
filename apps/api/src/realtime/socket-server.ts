@@ -135,6 +135,9 @@ export function attachSocketServer(deps: {
     try {
       const pub = redis.duplicate();
       const sub = redis.duplicate();
+      // Always attach error listeners so transient Upstash TLS drops never crash Node.js
+      pub.on("error", (err) => logger.warn({ err }, "Socket.IO Redis pub client error"));
+      sub.on("error", (err) => logger.warn({ err }, "Socket.IO Redis sub client error"));
       io.adapter(createAdapter(pub, sub));
       pubSubClients = [pub, sub];
       logger.info("Socket.IO Redis adapter attached");
@@ -534,6 +537,18 @@ export function attachSocketServer(deps: {
     socket.on(
       CALL_SOCKET_EVENTS.SIGNAL,
       async (raw: unknown, ack?: (res: { ok: boolean; error?: string }) => void) => {
+        const now = Date.now();
+        const sb = signalRateBuckets.get(`call:${userId}`);
+        if (!sb || sb.resetAt <= now) {
+          signalRateBuckets.set(`call:${userId}`, { count: 1, resetAt: now + 60_000 });
+        } else {
+          sb.count += 1;
+          if (sb.count > 240) {
+            ack?.({ ok: false, error: "RATE_LIMITED" });
+            return;
+          }
+        }
+
         const parsed = CallSignalSchema.safeParse(raw);
         if (!parsed.success) {
           ack?.({ ok: false, error: "VALIDATION_ERROR" });

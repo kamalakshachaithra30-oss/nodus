@@ -33,12 +33,15 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
   const socketRef = useRef<Socket | null>(null);
 
   const token = session?.access_token ?? null;
+  const hasToken = Boolean(token);
   const userId = user?.id ?? null;
   const tokenRef = useRef<string | null>(token);
   tokenRef.current = token;
 
+  // Key socket lifecycle on userId + hasToken (NOT raw token string) so routine
+  // Supabase JWT refreshes never tear down active calls or drop in-flight message ACKs.
   useEffect(() => {
-    if (!token || !userId) {
+    if (!hasToken || !userId) {
       socketRef.current?.disconnect();
       socketRef.current = null;
       setSocket(null);
@@ -108,7 +111,7 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
       instance.disconnect();
       socketRef.current = null;
     };
-  }, [token, userId]);
+  }, [hasToken, userId]);
 
   const value = useMemo(() => ({ socket, status }), [socket, status]);
   return (

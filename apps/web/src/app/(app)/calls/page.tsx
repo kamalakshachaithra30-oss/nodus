@@ -26,6 +26,11 @@ import { ConfigurationNotice } from "@/components/layout/configuration-notice";
 import { Button } from "@/components/ui/button";
 import { GlassPanel } from "@/components/ui/glass-panel";
 import { apiRequest } from "@/lib/api-client";
+import {
+  cacheCallHistory,
+  getOfflineDb,
+  loadCachedCallHistory,
+} from "@/lib/offline/db";
 
 export default function CallsPage() {
   const { configured, session, user } = useAuth();
@@ -35,6 +40,11 @@ export default function CallsPage() {
   const [loading, setLoading] = useState(false);
 
   const loadData = useCallback(async () => {
+    const db = getOfflineDb();
+    if (db && user?.id) {
+      const cached = await loadCachedCallHistory(db, user.id).catch(() => []);
+      if (cached.length > 0) setCalls(cached);
+    }
     if (!session) return;
     setLoading(true);
     try {
@@ -46,12 +56,15 @@ export default function CallsPage() {
       setCalls(h.calls);
       setPrivacy(p.privacy);
       setSfu(s);
+      if (db && user?.id) {
+        void cacheCallHistory(db, user.id, h.calls).catch(() => {});
+      }
     } catch {
-      // Migration 0008 may not be applied yet
+      // Migration 0008 may not be applied yet or offline (cached calls remain visible)
     } finally {
       setLoading(false);
     }
-  }, [session]);
+  }, [session, user?.id]);
 
   useEffect(() => {
     void loadData();
@@ -153,6 +166,10 @@ export default function CallsPage() {
                             method: "DELETE",
                             token: session.access_token,
                           });
+                          if (user?.id) {
+                            const db = getOfflineDb();
+                            await db?.callHistory.delete([user.id, c.id]).catch(() => {});
+                          }
                           void loadData();
                         }}
                         className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg hover:bg-red-500/10 text-red-400"

@@ -107,9 +107,10 @@ export class PostgresCallsStore implements CallsStore {
 
   async getCall(callId: string, userId: string): Promise<CallSessionRecord | null> {
     const res = await this.getPool().query(
-      `SELECT cs.*
+      `SELECT cs.*, p.display_name AS peer_display_name, p.username AS peer_username
        FROM public.call_sessions cs
        JOIN public.call_participants cp ON cp.call_id = cs.id AND cp.user_id = $2
+       LEFT JOIN public.profiles p ON p.id = CASE WHEN cs.initiator_user_id = $2 THEN cs.peer_user_id ELSE cs.initiator_user_id END
        WHERE cs.id = $1`,
       [callId, userId]
     );
@@ -159,6 +160,45 @@ export class PostgresCallsStore implements CallsStore {
         const allow = privRes.rows[0]?.allow_calls_from ?? "everyone";
         if (allow === "nobody" || privRes.rows[0]?.do_not_disturb) {
           throw new AppError(403, "FORBIDDEN", "Recipient is not accepting calls right now.");
+        }
+
+        // Clean up stale unanswered/abandoned calls before checking busy status
+        await client.query(
+          `UPDATE public.call_sessions
+           SET state = 'MISSED', ended_at = now(), end_reason = 'stale_ring_timeout'
+           WHERE state = 'RINGING' AND started_at < now() - interval '2 minutes'
+             AND (initiator_user_id IN ($1, $2) OR peer_user_id IN ($1, $2))`,
+          [params.initiatorUserId, params.peerUserId]
+        );
+        await client.query(
+          `UPDATE public.call_sessions
+           SET state = 'ENDED', ended_at = now(), end_reason = 'stale_call_timeout'
+           WHERE state IN ('ACCEPTED', 'CONNECTED', 'RECONNECTING')
+             AND started_at < now() - interval '6 hours'
+             AND (initiator_user_id IN ($1, $2) OR peer_user_id IN ($1, $2))`,
+          [params.initiatorUserId, params.peerUserId]
+        );
+
+        const busyRes = await client.query(
+          `SELECT id, peer_user_id, initiator_user_id FROM public.call_sessions
+           WHERE call_type = 'direct'
+             AND state IN ('RINGING', 'ACCEPTED', 'CONNECTED', 'RECONNECTING')
+             AND (initiator_user_id IN ($1, $2) OR peer_user_id IN ($1, $2))
+           LIMIT 1`,
+          [params.initiatorUserId, params.peerUserId]
+        );
+        if (busyRes.rows[0]) {
+          const busyRow = busyRes.rows[0];
+          const recipientBusy =
+            String(busyRow.initiator_user_id) === params.peerUserId ||
+            String(busyRow.peer_user_id) === params.peerUserId;
+          throw new AppError(
+            409,
+            "CONFLICT",
+            recipientBusy
+              ? "Recipient is currently busy on another call."
+              : "You already have an active call in progress."
+          );
         }
       }
 

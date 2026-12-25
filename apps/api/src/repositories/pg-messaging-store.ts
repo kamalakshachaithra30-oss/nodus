@@ -1046,6 +1046,21 @@ export class PostgresMessagingStore implements MessagingStore {
         }
       }
 
+      // Verify replyToId exists in this conversation so replying to an unsynced
+      // local-only message never aborts INSERT with FK violation (23503).
+      let validReplyToId: string | null = null;
+      if (input.replyToId) {
+        const replyCheck = await client.query(
+          `SELECT id FROM public.messages
+           WHERE conversation_id = $1 AND (id = $2 OR client_msg_id = $2)
+           LIMIT 1`,
+          [conversationId, input.replyToId]
+        );
+        if (replyCheck.rows[0]) {
+          validReplyToId = String(replyCheck.rows[0].id);
+        }
+      }
+
       const inserted = await client.query(
         `
         INSERT INTO public.messages (
@@ -1064,7 +1079,7 @@ export class PostgresMessagingStore implements MessagingStore {
           input.messageType,
           input.body,
           input.originTransport,
-          input.replyToId ?? null,
+          validReplyToId,
           clientCreatedAt,
         ]
       );
@@ -1101,6 +1116,24 @@ export class PostgresMessagingStore implements MessagingStore {
       return { message: hydrated!, duplicate: false, memberUserIds };
     } catch (err) {
       await client.query("ROLLBACK");
+      // Handle concurrent duplicate retries (Socket.IO + REST outbox race) gracefully
+      if (isPgUniqueViolation(err)) {
+        const dupRes = await this.getPool().query(
+          `SELECT * FROM public.messages
+           WHERE conversation_id = $1 AND sender_id = $2 AND client_msg_id = $3
+           LIMIT 1`,
+          [conversationId, senderId, input.clientMsgId]
+        );
+        if (dupRes.rows[0]) {
+          const memberUserIds = await this.listConversationMemberIds(conversationId);
+          const [hydrated] = await this.hydrateMessages(
+            this.getPool(),
+            [dupRes.rows[0]],
+            senderId
+          );
+          return { message: hydrated!, duplicate: true, memberUserIds };
+        }
+      }
       throw err;
     } finally {
       client.release();

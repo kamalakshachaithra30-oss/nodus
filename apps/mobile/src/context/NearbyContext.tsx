@@ -3,7 +3,7 @@ import { generateUuidV7, sha256Hex, type CanonicalMessageEnvelope, type NearbyRa
 import type { DiscoveredNearbyPeer, IncomingConnectionRequestEvent, NativeNearbyTransportAdapter, NearbyTopologyStrategy } from "@nodus/native-nearby";
 import type { MessageRecord, PairedDeviceRecord } from "@nodus/shared-types";
 import { mobileApiRequest } from "@/lib/api-client";
-import { savePairedDevices, upsertMessage } from "@/lib/db/sqlite";
+import { savePairedDevices, updateMessageStatus, upsertMessage } from "@/lib/db/sqlite";
 import { getOrRotateAnonymousTag } from "@/lib/device";
 import { createMobileNearbyAdapter } from "@/lib/nearby-bridge";
 import { useAuth } from "./AuthContext";
@@ -107,29 +107,9 @@ export function NearbyProvider({ children }: { children: React.ReactNode }) {
           persistedAt: new Date().toISOString(),
         });
       } else if (frame.type === "message_ack" && frame.status !== "rejected") {
-        // Recipient confirmed durable local persist — update sender's local record truthfully
-        await upsertMessage(user.id, {
-          id: frame.clientMsgId,
-          clientMsgId: frame.clientMsgId,
-          conversationId: frame.conversationId,
-          senderId: user.id,
-          senderDeviceId: deviceId,
-          messageType: "text",
-          body: null,
-          isEncrypted: false,
-          originTransport: "nearby_native",
-          replyToId: null,
-          replyPreview: null,
-          forwardedFromId: null,
-          isPinned: false,
-          isBookmarked: false,
-          editedAt: null,
-          deletedForAllAt: null,
-          clientCreatedAt: frame.persistedAt,
-          createdAt: frame.persistedAt,
-          reactions: [],
-          deliveryStatus: "accepted_nearby",
-        });
+        // Recipient confirmed durable local persist — update ONLY delivery status
+        // without overwriting the sender's message body!
+        await updateMessageStatus(user.id, frame.clientMsgId, "accepted_nearby", null);
       }
     },
     [user, deviceId]

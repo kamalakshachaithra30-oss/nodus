@@ -19,10 +19,13 @@ import {
   MonitorOff,
   Phone,
   PhoneOff,
+  PictureInPicture2,
+  RefreshCw,
   Shrink,
   Signal,
   Video,
   VideoOff,
+  Volume2,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -37,6 +40,7 @@ import {
 import { useAuth } from "@/components/auth/auth-provider";
 import { useSocket } from "@/lib/socket/socket-provider";
 import { apiRequest } from "@/lib/api-client";
+import { cacheCallHistory, getOfflineDb } from "@/lib/offline/db";
 
 type CallViewMode = "minimized" | "compact" | "expanded";
 
@@ -73,6 +77,9 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const [active, setActive] = useState<ActiveCallState | null>(null);
   const [hasRemoteVideo, setHasRemoteVideo] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
+  const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
+  const [selectedSinkId, setSelectedSinkId] = useState<string>("");
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
@@ -88,6 +95,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const activeCallIdRef = useRef<string | null>(null);
   const statsTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const durationTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const ringTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     activeCallIdRef.current = active?.call.id ?? null;
@@ -96,8 +104,10 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const cleanupMedia = useCallback(() => {
     if (statsTimerRef.current) clearInterval(statsTimerRef.current);
     if (durationTimerRef.current) clearInterval(durationTimerRef.current);
+    if (ringTimeoutRef.current) clearTimeout(ringTimeoutRef.current);
     statsTimerRef.current = null;
     durationTimerRef.current = null;
+    ringTimeoutRef.current = null;
 
     pendingIceRef.current = [];
     pendingOfferRef.current = null;
@@ -225,6 +235,72 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const togglePictureInPicture = useCallback(async () => {
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if (remoteVideoRef.current && document.pictureInPictureEnabled) {
+        await remoteVideoRef.current.requestPictureInPicture();
+      } else {
+        toast.info("Picture-in-Picture is not supported in this browser.");
+      }
+    } catch {
+      toast.info("Could not enter Picture-in-Picture.");
+    }
+  }, []);
+
+  const refreshAudioOutputs = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      setAudioOutputs(devices.filter((d) => d.kind === "audiooutput"));
+    } catch {
+      // Ignore permission/browser restriction
+    }
+  }, []);
+
+  const handleSelectAudioOutput = useCallback(async (sinkId: string) => {
+    const audioEl = remoteAudioRef.current as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+    if (!audioEl?.setSinkId) {
+      toast.info("Speaker selection is not supported in this browser.");
+      return;
+    }
+    try {
+      await audioEl.setSinkId(sinkId);
+      setSelectedSinkId(sinkId);
+    } catch {
+      toast.error("Could not switch audio output device.");
+    }
+  }, []);
+
+  const flipCamera = useCallback(async () => {
+    if (!pcRef.current || !localStreamRef.current) return;
+    const nextFacing = facingMode === "user" ? "environment" : "user";
+    try {
+      const camStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: nextFacing } },
+      });
+      const newTrack = camStream.getVideoTracks()[0];
+      if (!newTrack) return;
+      const oldTrack = localStreamRef.current.getVideoTracks()[0];
+      const sender = pcRef.current.getSenders().find((s) => s.track?.kind === "video");
+      if (sender) await sender.replaceTrack(newTrack);
+      if (oldTrack) {
+        localStreamRef.current.removeTrack(oldTrack);
+        oldTrack.stop();
+      }
+      localStreamRef.current.addTrack(newTrack);
+      setFacingMode(nextFacing);
+      attachStreams();
+    } catch {
+      toast.info("Only one camera is available on this device.");
+    }
+  }, [facingMode, attachStreams]);
+
+  useEffect(() => {
+    if (active) void refreshAudioOutputs();
+  }, [active, refreshAudioOutputs]);
+
   const startStatsPolling = useCallback((pc: RTCPeerConnection) => {
     if (statsTimerRef.current) clearInterval(statsTimerRef.current);
     statsTimerRef.current = setInterval(async () => {
@@ -309,6 +385,10 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
 
       pc.onconnectionstatechange = () => {
         if (pc.connectionState === "connected") {
+          if (ringTimeoutRef.current) {
+            clearTimeout(ringTimeoutRef.current);
+            ringTimeoutRef.current = null;
+          }
           setActive((prev) => (prev ? { ...prev, statusLabel: "Connected" } : prev));
           if (!durationTimerRef.current) {
             durationTimerRef.current = setInterval(() => {
@@ -390,6 +470,27 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           quality: "good",
           durationSec: 0,
         });
+
+        const db = getOfflineDb();
+        if (db) {
+          void cacheCallHistory(db, user.id, [
+            { ...call, peerDisplayName: params.peerName },
+          ]).catch(() => {});
+        }
+
+        // Auto-timeout unanswered outgoing calls after 45 seconds
+        ringTimeoutRef.current = setTimeout(() => {
+          ringTimeoutRef.current = null;
+          if (activeCallIdRef.current !== call.id) return;
+          cleanupMedia();
+          setActive(null);
+          toast.info("No answer — call marked as missed.");
+          void apiRequest(`/api/v1/calls/${call.id}/missed`, {
+            method: "POST",
+            token: session.access_token,
+            body: { reason: "ring_timeout" },
+          }).catch(() => {});
+        }, 45_000);
 
         const pc = await createPeerConnection(call.id, params.peerUserId);
         stream.getTracks().forEach((t) => pc.addTrack(t, stream));
@@ -591,13 +692,42 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!socket || !user) return;
 
+    const resolveCallerName = async (
+      call: CallSessionRecord,
+      fromUserId: string
+    ): Promise<string> => {
+      if (call.peerDisplayName?.trim()) return call.peerDisplayName.trim();
+      if (call.peerUsername?.trim()) return `@${call.peerUsername.trim()}`;
+      try {
+        const db = getOfflineDb();
+        if (db) {
+          const conv = await db.conversations.get([user.id, call.conversationId]);
+          if (conv?.peer?.id === fromUserId && conv.peer.displayName) {
+            return conv.peer.displayName;
+          }
+          const profile = await db.profiles.get([user.id, fromUserId]);
+          if (profile?.displayName) return profile.displayName;
+          if (profile?.username) return `@${profile.username}`;
+          const allConvs = await db.conversations.where("ownerUserId").equals(user.id).toArray();
+          const match = allConvs.find((c) => c.peer?.id === fromUserId);
+          if (match?.peer?.displayName) return match.peer.displayName;
+        }
+      } catch {
+        // Ignore IndexedDB read errors during signaling
+      }
+      return "Incoming call";
+    };
+
     const onInvite = (payload: { call: CallSessionRecord; fromUserId: string }) => {
       if (payload.fromUserId === user.id) return;
+      const initialName =
+        payload.call.peerDisplayName?.trim() ||
+        (payload.call.peerUsername?.trim() ? `@${payload.call.peerUsername.trim()}` : "Incoming call");
       setActive((prev) => {
         if (prev) return prev;
         return {
           call: payload.call,
-          peerName: payload.call.peerDisplayName ?? "Nodus contact",
+          peerName: initialName,
           direction: "incoming",
           statusLabel: "Incoming call...",
           audioEnabled: true,
@@ -608,10 +738,21 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
           durationSec: 0,
         };
       });
+      if (!payload.call.peerDisplayName?.trim()) {
+        void resolveCallerName(payload.call, payload.fromUserId).then((resolved) => {
+          setActive((prev) =>
+            prev && prev.call.id === payload.call.id ? { ...prev, peerName: resolved } : prev
+          );
+        });
+      }
     };
 
     const onAccepted = async (payload: { call: CallSessionRecord; byUserId: string }) => {
       if (payload.byUserId === user.id) return;
+      if (ringTimeoutRef.current) {
+        clearTimeout(ringTimeoutRef.current);
+        ringTimeoutRef.current = null;
+      }
       const pc = pcRef.current;
       if (!pc) {
         // Buffer accepted event until caller finishes creating PeerConnection
@@ -665,9 +806,18 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
-    const onEnded = () => {
+    const onEnded = (payload?: { call?: CallSessionRecord }) => {
+      if (payload?.call && user) {
+        const db = getOfflineDb();
+        if (db) void cacheCallHistory(db, user.id, [payload.call]).catch(() => {});
+      }
       cleanupMedia();
       setActive(null);
+    };
+
+    const onTimeout = (payload?: { call?: CallSessionRecord }) => {
+      toast.info("Call missed (no answer).");
+      onEnded(payload);
     };
 
     socket.on(CALL_SOCKET_EVENTS.INVITE, onInvite);
@@ -675,6 +825,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     socket.on(CALL_SOCKET_EVENTS.SIGNAL, onSignal);
     socket.on(CALL_SOCKET_EVENTS.REJECTED, onEnded);
     socket.on(CALL_SOCKET_EVENTS.ENDED, onEnded);
+    socket.on(CALL_SOCKET_EVENTS.TIMEOUT, onTimeout);
 
     return () => {
       socket.off(CALL_SOCKET_EVENTS.INVITE, onInvite);
@@ -682,6 +833,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       socket.off(CALL_SOCKET_EVENTS.SIGNAL, onSignal);
       socket.off(CALL_SOCKET_EVENTS.REJECTED, onEnded);
       socket.off(CALL_SOCKET_EVENTS.ENDED, onEnded);
+      socket.off(CALL_SOCKET_EVENTS.TIMEOUT, onTimeout);
     };
   }, [socket, user, cleanupMedia, sendOffer, handleRemoteOffer, flushPendingIce]);
 
@@ -746,6 +898,17 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                     ) : (
                       <Expand className="h-4 w-4" />
                     )}
+                  </button>
+                )}
+                {active.viewMode === "expanded" && hasRemoteVideo && (
+                  <button
+                    type="button"
+                    onClick={() => void togglePictureInPicture()}
+                    className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg hover:bg-[var(--glass-surface-hover)]"
+                    aria-label="Picture-in-Picture"
+                    title="Picture-in-Picture"
+                  >
+                    <PictureInPicture2 className="h-4 w-4" />
                   </button>
                 )}
                 {active.viewMode === "expanded" && (
@@ -880,6 +1043,39 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
                 >
                   {active.videoEnabled ? <Video className="h-4 w-4 text-white" /> : <VideoOff className="h-4 w-4" />}
                 </button>
+                {active.videoEnabled && !active.screenSharing && (
+                  <button
+                    type="button"
+                    onClick={() => void flipCamera()}
+                    className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-xl border"
+                    style={{ borderColor: "var(--glass-border)", background: "var(--input-bg)" }}
+                    aria-label="Switch camera"
+                    title="Switch front/back camera"
+                  >
+                    <RefreshCw className="h-4 w-4" />
+                  </button>
+                )}
+                {audioOutputs.length > 1 && (
+                  <label
+                    className="flex h-10 items-center gap-1 rounded-xl border px-2 text-[11px]"
+                    style={{ borderColor: "var(--glass-border)", background: "var(--input-bg)" }}
+                    title="Audio output device"
+                  >
+                    <Volume2 className="h-3.5 w-3.5 shrink-0" />
+                    <select
+                      value={selectedSinkId}
+                      onChange={(e) => void handleSelectAudioOutput(e.target.value)}
+                      className="max-w-[90px] bg-transparent outline-none"
+                      aria-label="Select speaker"
+                    >
+                      {audioOutputs.map((d, idx) => (
+                        <option key={d.deviceId || idx} value={d.deviceId}>
+                          {d.label || `Speaker ${idx + 1}`}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <button
                   type="button"
                   onClick={() => void toggleScreenShare()}

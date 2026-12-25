@@ -17,13 +17,14 @@ export class ApiClientError extends Error {
 export interface RequestOptions extends Omit<RequestInit, "body"> {
   token?: string | null;
   body?: unknown;
+  timeoutMs?: number;
 }
 
 export async function apiRequest<T>(
   path: string,
   options: RequestOptions = {}
 ): Promise<T> {
-  const { token, body, headers, ...rest } = options;
+  const { token, body, headers, timeoutMs = 20_000, signal, ...rest } = options;
   const url = `${API_URL}${path.startsWith("/") ? path : `/${path}`}`;
 
   const reqHeaders = new Headers(headers);
@@ -37,19 +38,44 @@ export async function apiRequest<T>(
     reqHeaders.set("X-Device-Id", getOrCreateDeviceId());
   }
 
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
   let res: Response;
   try {
     res = await fetch(url, {
       ...rest,
       headers: reqHeaders,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
     });
   } catch {
     throw new ApiClientError(
       0,
       "SERVICE_UNAVAILABLE",
-      "Cannot reach Nodus API server. Check that apps/api is running."
+      timedOut
+        ? "Request timed out. Your server may be waking up — please retry."
+        : "Cannot reach Nodus API server. Check your internet connection."
     );
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onExternalAbort);
   }
 
   const json = (await res.json().catch(() => null)) as ApiResponse<T> | null;

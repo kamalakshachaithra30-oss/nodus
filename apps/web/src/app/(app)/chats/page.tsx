@@ -215,6 +215,8 @@ function ChatsContent() {
       }
 
       setLoadingMessages(true);
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 20_000);
       try {
         const res = await fetch(
           `${(process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000").replace(/\/$/, "")}/api/v1/conversations/${convId}/messages?limit=40`,
@@ -223,6 +225,7 @@ function ChatsContent() {
               Authorization: `Bearer ${token}`,
               "X-Device-Id": getOrCreateDeviceId(),
             },
+            signal: controller.signal,
           }
         );
         const json = (await res.json()) as {
@@ -257,6 +260,7 @@ function ChatsContent() {
         reportApiFailure();
         toast.info("Showing messages cached on this device.");
       } finally {
+        window.clearTimeout(timeoutId);
         setLoadingMessages(false);
       }
     },
@@ -271,7 +275,7 @@ function ChatsContent() {
     setConvSearch("");
     setConvSearchResults([]);
 
-    if (!activeId || !token) {
+    if (!activeId || !userId) {
       setMessages([]);
       setPinnedMessages([]);
       return;
@@ -280,13 +284,18 @@ function ChatsContent() {
     const existing = conversations.find((c) => c.id === activeId);
     setInitialUnreadCount(existing?.unreadCount ?? 0);
 
+    // Always load cached IndexedDB messages even when offline or before token hydrates!
     void loadMessages(activeId);
+
+    if (!token) {
+      return;
+    }
 
     // Mark conversation read on server & emit Socket read event
     if (socket?.connected) {
       socket.emit(SOCKET_EVENTS.CONVERSATION_JOIN, { conversationId: activeId });
       socket.emit(SOCKET_EVENTS.MESSAGE_READ, { conversationId: activeId });
-    } else {
+    } else if (browserOnline) {
       void apiRequest(`/api/v1/conversations/${activeId}/read`, {
         method: "POST",
         token,
@@ -306,7 +315,7 @@ function ChatsContent() {
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId, token]);
+  }, [activeId, token, userId]);
 
   // Real-time Socket.IO event listeners (deduplicated by clientMsgId / id)
   useEffect(() => {
@@ -731,13 +740,29 @@ function ChatsContent() {
       return;
     }
 
-    // 3. Flush immediately via Socket.IO if connected, otherwise OutboxSyncEngine REST batch
+    // 3. Flush immediately via Socket.IO if connected (with 10s ACK timeout fallback),
+    //    otherwise flush via idempotent OutboxSyncEngine REST batch /api/v1/messages/sync.
     if (socket?.connected) {
       setMessages((prev) =>
         prev.map((m) =>
           m.clientMsgId === clientMsgId ? { ...m, deliveryStatus: "syncing" } : m
         )
       );
+
+      let settled = false;
+      const ackTimeout = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        // Socket ACK dropped (e.g. cold restart/proxy hiccup) — fall back to REST outbox sync!
+        void flushNow(true).then(async () => {
+          const db = getOfflineDb();
+          if (db) {
+            const merged = await loadCachedMessages(db, userId, activeId);
+            setMessages(merged);
+          }
+        });
+      }, 10_000);
+
       socket.emit(
         SOCKET_EVENTS.MESSAGE_SEND,
         {
@@ -754,6 +779,9 @@ function ChatsContent() {
           message?: MessageRecord;
           error?: { code?: string; message: string };
         }) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(ackTimeout);
           const db = getOfflineDb();
           if (ack?.ok && ack.message) {
             if (db) {
@@ -763,8 +791,42 @@ function ChatsContent() {
             setMessages((prev) =>
               prev.map((m) => (m.clientMsgId === clientMsgId ? ack.message! : m))
             );
+          } else if (ack?.error?.code === "FORBIDDEN" || ack?.error?.code === "VALIDATION_ERROR") {
+            const reason = ack.error.message || "Message rejected by server.";
+            if (db) {
+              await db.transaction("rw", [db.outbox, db.messages, db.failedSync], async () => {
+                await db.outbox.update([userId, clientMsgId], {
+                  status: "failed",
+                  lastError: reason,
+                });
+                await db.messages.update([userId, activeId, clientMsgId], {
+                  deliveryStatus: "failed",
+                  failureReason: reason,
+                });
+                await db.failedSync.put({
+                  ownerUserId: userId,
+                  id: clientMsgId,
+                  clientMsgId,
+                  conversationId: activeId,
+                  body: text,
+                  errorCode: ack.error?.code ?? "REJECTED",
+                  errorMessage: reason,
+                  permanent: true,
+                  failedAt: new Date().toISOString(),
+                });
+              });
+              await refreshCounts();
+            }
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.clientMsgId === clientMsgId
+                  ? { ...m, deliveryStatus: "failed", failureReason: reason }
+                  : m
+              )
+            );
+            toast.error(reason);
           } else {
-            // Keep safely in IndexedDB outbox for exponential-backoff retry!
+            // Transient failure -> keep safely in IndexedDB outbox and retry via REST sync!
             setMessages((prev) =>
               prev.map((m) =>
                 m.clientMsgId === clientMsgId
@@ -772,7 +834,12 @@ function ChatsContent() {
                   : m
               )
             );
-            void flushNow(false);
+            void flushNow(true).then(async () => {
+              if (db) {
+                const merged = await loadCachedMessages(db, userId, activeId);
+                setMessages(merged);
+              }
+            });
           }
         }
       );

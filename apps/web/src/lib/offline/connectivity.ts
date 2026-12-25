@@ -40,7 +40,7 @@ export function deriveConnectionState(input: {
   return "online_synced";
 }
 
-export async function probeServerHealth(apiUrl: string, timeoutMs = 4000): Promise<boolean> {
+export async function probeServerHealth(apiUrl: string, timeoutMs = 10_000): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {

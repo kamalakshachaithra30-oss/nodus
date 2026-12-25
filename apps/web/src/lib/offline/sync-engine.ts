@@ -150,17 +150,12 @@ export async function upsertServerMessage(
   serverMsg: MessageRecord
 ): Promise<void> {
   const nowIso = new Date().toISOString();
-  await db.transaction("rw", [db.messages, db.outbox], async () => {
+  await db.transaction("rw", [db.messages, db.outbox, db.conversations], async () => {
     const existing = await db.messages.get([
       ownerUserId,
       serverMsg.conversationId,
       serverMsg.clientMsgId,
     ]);
-
-    // Protect unsent local-only message from stale overwrite
-    if (existing?.isLocalOnly && existing.deliveryStatus !== "syncing") {
-      // Server actually HAS this message (same clientMsgId) -> reconcile safely!
-    }
 
     // Preserve higher delivery status if already confirmed delivered/read locally
     let deliveryStatus = serverMsg.deliveryStatus;
@@ -183,6 +178,33 @@ export async function upsertServerMessage(
 
     // Clear matching outbox entry once server confirmed ownership
     await db.outbox.delete([ownerUserId, serverMsg.clientMsgId]);
+
+    // Keep cached conversation preview & ordering up-to-date for offline reloads
+    const conv = await db.conversations.get([ownerUserId, serverMsg.conversationId]);
+    if (conv) {
+      const existingTs = new Date(conv.lastMessageAt).getTime();
+      const incomingTs = new Date(serverMsg.clientCreatedAt).getTime();
+      const isSameLast =
+        conv.lastMessage?.id === serverMsg.id ||
+        conv.lastMessage?.id === serverMsg.clientMsgId;
+      if (incomingTs >= existingTs || isSameLast) {
+        await db.conversations.put({
+          ...conv,
+          lastMessageAt:
+            incomingTs >= existingTs ? serverMsg.clientCreatedAt : conv.lastMessageAt,
+          lastMessage: {
+            id: serverMsg.id,
+            senderId: serverMsg.senderId,
+            body: serverMsg.body,
+            messageType: serverMsg.messageType,
+            deletedForAllAt: serverMsg.deletedForAllAt,
+            createdAt: serverMsg.createdAt,
+            deliveryStatus,
+          },
+          cachedAt: nowIso,
+        });
+      }
+    }
   });
 }
 

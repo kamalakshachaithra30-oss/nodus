@@ -8,24 +8,34 @@ import { GradientScreen } from "@/components/GradientScreen";
 import { useAuth } from "@/context/AuthContext";
 import { useTheme } from "@/context/ThemeContext";
 import { mobileApiRequest } from "@/lib/api-client";
+import { cacheContacts, loadCachedContacts } from "@/lib/db/sqlite";
 
 export default function ContactsTabScreen() {
   const router = useRouter();
-  const { session, deviceId } = useAuth();
+  const { user, session, deviceId } = useAuth();
   const { tokens } = useTheme();
   const [contacts, setContacts] = useState<ContactRecord[]>([]);
   const [search, setSearch] = useState("");
   const [results, setResults] = useState<PublicProfile[]>([]);
 
   useEffect(() => {
+    if (!user?.id) return;
+    void loadCachedContacts(user.id)
+      .then((cached) => {
+        if (cached.length > 0) setContacts(cached);
+      })
+      .catch(() => {});
     if (!session) return;
     void mobileApiRequest<{ contacts: ContactRecord[] }>("/api/v1/contacts", {
       token: session.access_token,
       deviceId,
     })
-      .then((d) => setContacts(d.contacts))
+      .then((d) => {
+        setContacts(d.contacts);
+        void cacheContacts(user.id, d.contacts).catch(() => {});
+      })
       .catch(() => {});
-  }, [session, deviceId]);
+  }, [user?.id, session, deviceId]);
 
   useEffect(() => {
     if (!session || search.trim().length < 2) {
