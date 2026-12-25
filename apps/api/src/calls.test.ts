@@ -168,6 +168,32 @@ describe("@nodus/api Phase 8 voice/video calls & state machine", () => {
     const invalidAccept = await request(app).post(`/api/v1/calls/${callId}/accept`).set("Authorization", "Bearer bob");
     expect(invalidAccept.status).toBe(409);
 
+    // Initiate -> Accept -> Connected (both peers reporting connected idempotently) MUST return 200
+    const call2 = await request(app)
+      .post("/api/v1/calls")
+      .set("Authorization", "Bearer alice")
+      .send({ conversationId: convId, mediaKind: "audio", callType: "direct", recipientUserId: BOB });
+    expect(call2.status).toBe(201);
+    const call2Id = call2.body.data.call.id;
+
+    const accepted = await request(app)
+      .post(`/api/v1/calls/${call2Id}/accept`)
+      .set("Authorization", "Bearer bob");
+    expect(accepted.status).toBe(200);
+    expect(accepted.body.data.call.state).toBe("ACCEPTED");
+
+    const conn1 = await request(app)
+      .post(`/api/v1/calls/${call2Id}/connected`)
+      .set("Authorization", "Bearer bob");
+    expect(conn1.status).toBe(200);
+    expect(conn1.body.data.call.state).toBe("CONNECTED");
+
+    const conn2 = await request(app)
+      .post(`/api/v1/calls/${call2Id}/connected`)
+      .set("Authorization", "Bearer alice");
+    expect(conn2.status).toBe(200);
+    expect(conn2.body.data.call.state).toBe("CONNECTED");
+
     // Privacy setting `nobody` blocks future calls
     await request(app).patch("/api/v1/calls/privacy").set("Authorization", "Bearer bob").send({ allowCallsFrom: "nobody" });
     const blocked = await request(app)

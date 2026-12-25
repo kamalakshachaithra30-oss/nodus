@@ -255,6 +255,11 @@ export class PostgresCallsStore implements CallsStore {
       if (!canTransitionCallState(fromState, params.nextState)) {
         throw new AppError(409, "CONFLICT", `Invalid call transition: ${fromState} → ${params.nextState}`);
       }
+      // Idempotent same-state transition (e.g. both peers reporting CONNECTED)
+      if (fromState === params.nextState && !params.endReason) {
+        await client.query("COMMIT");
+        return mapCall(cur);
+      }
 
       const isTerminal = TERMINAL_CALL_STATES.has(params.nextState);
       const connectedAt = params.nextState === "CONNECTED" && !cur.connected_at ? new Date().toISOString() : cur.connected_at;
