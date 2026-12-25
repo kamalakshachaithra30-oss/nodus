@@ -21,6 +21,7 @@ export interface NavItem {
     | "UploadCloud";
   group: "core" | "account" | "upcoming";
   phaseBadge?: string;
+  adminOnly?: boolean;
   description: string;
 }
 
@@ -130,6 +131,7 @@ export const ACCOUNT_NAV_ITEMS: NavItem[] = [
     href: "/admin/releases",
     icon: "UploadCloud",
     group: "account",
+    adminOnly: true,
     description: "Developer APK publishing & Supabase cloud updates",
   },
 ];

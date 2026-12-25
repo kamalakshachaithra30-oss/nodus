@@ -112,6 +112,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     user?.email?.split("@")[0] ??
     "Account";
   const handle = profile?.username ? `@${profile.username}` : configured ? "Signed out" : "Setup pending";
+  const isAdmin =
+    profile?.role === "admin" ||
+    (user?.app_metadata as { nodus_role?: string } | undefined)?.nodus_role === "admin";
+  const visibleAccountNavItems = ACCOUNT_NAV_ITEMS.filter(
+    (item) => !item.adminOnly || isAdmin
+  );
 
   const handleSignOut = async () => {
     if (pendingCount > 0) {
@@ -276,7 +282,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 Account
               </p>
             )}
-            {ACCOUNT_NAV_ITEMS.map((item) => {
+            {visibleAccountNavItems.map((item) => {
               const active =
                 pathname === item.href || pathname.startsWith(`${item.href}/`);
               return (
@@ -564,7 +570,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-2.5">
-                {[...PRIMARY_NAV_ITEMS, ...ACCOUNT_NAV_ITEMS].map((item) => (
+                {[...PRIMARY_NAV_ITEMS, ...visibleAccountNavItems].map((item) => (
                   <Link
                     key={item.id}
                     href={item.href}

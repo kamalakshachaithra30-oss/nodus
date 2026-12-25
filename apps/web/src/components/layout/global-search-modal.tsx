@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AnimatePresence, motion } from "framer-motion";
 import { ArrowRight, Search, X } from "lucide-react";
+import { useAuth } from "@/components/auth/auth-provider";
 import { ALL_NAV_ITEMS } from "@/lib/navigation";
 import { useUiStore } from "@/stores/ui-store";
 
@@ -18,8 +19,12 @@ const SETTINGS_SHORTCUTS = [
 
 export function GlobalSearchModal() {
   const { searchOpen, setSearchOpen } = useUiStore();
+  const { user, profile } = useAuth();
   const [query, setQuery] = useState("");
   const router = useRouter();
+  const isAdmin =
+    profile?.role === "admin" ||
+    (user?.app_metadata as { nodus_role?: string } | undefined)?.nodus_role === "admin";
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -41,7 +46,7 @@ export function GlobalSearchModal() {
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
     const combined = [
-      ...ALL_NAV_ITEMS.map((item) => ({
+      ...ALL_NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin).map((item) => ({
         key: `nav-${item.id}`,
         group: "Navigation",
         label: item.label,
@@ -65,7 +70,7 @@ export function GlobalSearchModal() {
         r.label.toLowerCase().includes(q) ||
         r.description.toLowerCase().includes(q)
     );
-  }, [query]);
+  }, [query, isAdmin]);
 
   const navigate = (href: string) => {
     setSearchOpen(false);

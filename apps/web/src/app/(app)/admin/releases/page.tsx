@@ -443,9 +443,8 @@ export default function AppReleaseManagerPage() {
       <GlassPanel className="p-8 text-center">
         <ShieldAlert className="mx-auto mb-3 h-10 w-10 text-red-400" />
         <h1 className="text-xl font-bold">Access Restricted</h1>
-        <p className="mt-2 text-sm text-[var(--text-secondary)]">{forbidden}</p>
-        <p className="mt-3 text-xs text-[var(--text-muted)]">
-          To grant access, set <code>profiles.role = &apos;admin&apos;</code> in PostgreSQL or add the developer email to <code>RELEASE_ADMIN_EMAILS</code> on Render.
+        <p className="mt-2 text-sm text-[var(--text-secondary)]">
+          This page is only available to authorized administrators.
         </p>
       </GlassPanel>
     );
