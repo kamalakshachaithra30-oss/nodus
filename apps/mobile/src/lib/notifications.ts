@@ -114,9 +114,9 @@ export async function updateAppBadgeCount(totalUnread: number): Promise<void> {
   }
 }
 
-function rememberNotifiedInMemory(messageId: string): boolean {
-  if (inMemoryNotifiedIds.has(messageId)) return false;
-  inMemoryNotifiedIds.add(messageId);
+function rememberNotifiedInMemory(key: string): boolean {
+  if (inMemoryNotifiedIds.has(key)) return false;
+  inMemoryNotifiedIds.add(key);
   if (inMemoryNotifiedIds.size > 500) {
     const first = inMemoryNotifiedIds.values().next().value;
     if (first) inMemoryNotifiedIds.delete(first);
@@ -124,10 +124,30 @@ function rememberNotifiedInMemory(messageId: string): boolean {
   return true;
 }
 
+/**
+ * Atomically claims a notification slot for an incoming or missed call across
+ * JS Socket.IO, Expo Push, and native Kotlin `NodusFcmService` so a single call
+ * NEVER displays double incoming or double missed call notifications.
+ */
+export async function claimCallNotificationSlot(
+  kind: "call_invite" | "call_missed",
+  callId: string
+): Promise<boolean> {
+  if (!callId) return true;
+  const dedupKey = `${kind}:${callId}`;
+  if (!rememberNotifiedInMemory(dedupKey)) return false;
+  const nativeMod = getNativeNotif();
+  if (nativeMod?.claimMessageNotifiedNative) {
+    const claimed = await nativeMod.claimMessageNotifiedNative(dedupKey).catch(() => true);
+    if (!claimed) return false;
+  }
+  return true;
+}
+
 Notifications.setNotificationHandler({
   handleNotification: async (notification) => {
     const data = notification.request.content.data as
-      | { type?: string; conversationId?: string; messageId?: string }
+      | { type?: string; conversationId?: string; messageId?: string; callId?: string }
       | undefined;
 
     // Suppress banner/sound if the user is actively viewing this exact conversation
@@ -142,6 +162,22 @@ Notifications.setNotificationHandler({
         shouldPlaySound: false,
         shouldSetBadge: false,
       };
+    }
+
+    // Deduplicate remote FCM + Expo + local Socket.IO call notifications by callId
+    if ((data?.type === "call_invite" || data?.type === "call_missed") && data.callId) {
+      const identifier = notification.request.identifier;
+      // Local scheduled call notifications already claimed their slot before scheduling
+      if (!identifier.startsWith("call:") && !identifier.startsWith("missed:")) {
+        const claimed = await claimCallNotificationSlot(data.type, data.callId);
+        if (!claimed) {
+          return {
+            shouldShowAlert: false,
+            shouldPlaySound: false,
+            shouldSetBadge: false,
+          };
+        }
+      }
     }
 
     // Deduplicate remote FCM + Expo + local Socket.IO notifications sharing the same messageId

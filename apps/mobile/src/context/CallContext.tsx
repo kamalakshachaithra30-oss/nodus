@@ -40,7 +40,7 @@ import {
   type CallAudioRoute,
 } from "@/lib/call-audio";
 import { cacheCallHistory, getCachedPeerDisplayName } from "@/lib/db/sqlite";
-import { dismissCallNotification } from "@/lib/notifications";
+import { claimCallNotificationSlot, dismissCallNotification } from "@/lib/notifications";
 import { useAuth } from "./AuthContext";
 import { useChat } from "./ChatContext";
 
@@ -1021,23 +1021,26 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         remoteStreamUrl: null,
       });
       void startNativeIncomingRingtone();
-      void Notifications.scheduleNotificationAsync({
-        identifier: `call:${payload.call.id}`,
-        content: {
-          title: peerName,
-          body: payload.call.mediaKind === "video" ? "Incoming video call" : "Incoming voice call",
-          categoryIdentifier: "nodus_call_invite",
-          data: {
-            callId: payload.call.id,
-            conversationId: payload.call.conversationId,
-            mediaKind: payload.call.mediaKind,
-            callerName: peerName,
-            type: "call_invite",
+      void claimCallNotificationSlot("call_invite", payload.call.id).then((claimed) => {
+        if (!claimed) return;
+        void Notifications.scheduleNotificationAsync({
+          identifier: `call:${payload.call.id}`,
+          content: {
+            title: peerName,
+            body: payload.call.mediaKind === "video" ? "Incoming video call" : "Incoming voice call",
+            categoryIdentifier: "nodus_call_invite",
+            data: {
+              callId: payload.call.id,
+              conversationId: payload.call.conversationId,
+              mediaKind: payload.call.mediaKind,
+              callerName: peerName,
+              type: "call_invite",
+            },
+            ...(Platform.OS === "android" ? { channelId: "nodus_calls" } : {}),
           },
-          ...(Platform.OS === "android" ? { channelId: "nodus_calls" } : {}),
-        },
-        trigger: null,
-      }).catch(() => {});
+          trigger: null,
+        }).catch(() => {});
+      });
       router.push("/call");
       if (!payload.call.peerDisplayName?.trim() && peerName === "Nodus Contact") {
         void getCachedPeerDisplayName(userId, payload.fromUserId).then((cachedName) => {
@@ -1141,23 +1144,33 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     };
 
     const onTimeout = (payload?: { call?: CallSessionRecord }) => {
-      const peerId = payload?.call
-        ? payload.call.initiatorUserId === userId
-          ? payload.call.peerUserId
-          : payload.call.initiatorUserId
-        : null;
-      const missedName = payload?.call
-        ? resolveCallerNameSync(payload.call, peerId)
-        : "Missed call";
-      void Notifications.scheduleNotificationAsync({
-        content: {
-          title: "Missed call",
-          body: missedName,
-          data: { type: "call_missed" },
-          ...(Platform.OS === "android" ? { channelId: "nodus_calls" } : {}),
-        },
-        trigger: null,
-      }).catch(() => {});
+      const call = payload?.call;
+      if (call) {
+        void dismissCallNotification(call.id);
+        // Only notify the callee — never show a "Missed call" alert to the person who placed it!
+        if (call.initiatorUserId !== userId) {
+          const peerId = call.initiatorUserId;
+          const missedName = resolveCallerNameSync(call, peerId);
+          void claimCallNotificationSlot("call_missed", call.id).then((claimed) => {
+            if (!claimed) return;
+            void Notifications.scheduleNotificationAsync({
+              identifier: `missed:${call.id}`,
+              content: {
+                title: call.mediaKind === "video" ? "Missed video call" : "Missed voice call",
+                body: `From ${missedName}`,
+                data: {
+                  type: "call_missed",
+                  callId: call.id,
+                  conversationId: call.conversationId,
+                  callerName: missedName,
+                },
+                ...(Platform.OS === "android" ? { channelId: "nodus_calls" } : {}),
+              },
+              trigger: null,
+            }).catch(() => {});
+          });
+        }
+      }
       onEnded(payload);
     };
 

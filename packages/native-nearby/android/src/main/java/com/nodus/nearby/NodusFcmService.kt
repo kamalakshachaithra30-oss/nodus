@@ -84,11 +84,16 @@ class NodusFcmService : FirebaseMessagingService() {
     val callerName = resolveCallerName(data)
     val mediaKind = data["mediaKind"] ?: "audio"
 
-    // Clean up any active ringing notification first
+    // Clean up any active ringing notification first (always safe & idempotent)
     NodusCallAudio.stopRingtone()
     NodusCallConnectionService.disconnectCall(callId)
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     nm.cancel(NodusCallActionReceiver.callNotificationId(callId))
+
+    // Atomically deduplicate missed call alert across FCM retries, timer/hangup races, and JS Socket.IO
+    if (!NodusNativePrefs.claimMessageNotificationId(applicationContext, "call_missed:$callId")) {
+      return
+    }
 
     val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse("nodus://calls")).apply {
       setPackage(packageName)
@@ -107,6 +112,7 @@ class NodusFcmService : FirebaseMessagingService() {
       .setContentText("From $callerName")
       .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setOnlyAlertOnce(true)
       .setAutoCancel(true)
       .setContentIntent(pi)
       .build()
@@ -117,6 +123,11 @@ class NodusFcmService : FirebaseMessagingService() {
     val callId = data["callId"] ?: return
     val callerName = resolveCallerName(data)
     val mediaKind = data["mediaKind"] ?: "audio"
+
+    // Atomically deduplicate incoming call alert & ringtone across FCM retries and JS Socket.IO
+    if (!NodusNativePrefs.claimMessageNotificationId(applicationContext, "call_invite:$callId")) {
+      return
+    }
 
     // 1. Register with Android Telecom ConnectionService
     NodusCallConnectionService.addIncomingCall(applicationContext, callId, callerName, mediaKind)
@@ -171,6 +182,7 @@ class NodusFcmService : FirebaseMessagingService() {
       .setCategory(NotificationCompat.CATEGORY_CALL)
       .setPriority(NotificationCompat.PRIORITY_MAX)
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+      .setOnlyAlertOnce(true)
       .setOngoing(true)
       .setAutoCancel(false)
       .setTimeoutAfter(45_000L)

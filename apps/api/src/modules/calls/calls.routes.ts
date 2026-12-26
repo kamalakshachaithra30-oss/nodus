@@ -32,6 +32,16 @@ export function createCallsRouter(
 ) {
   const router = Router();
   const ringTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const missedPushSent = new Set<string>();
+  const claimMissedPush = (callId: string): boolean => {
+    if (missedPushSent.has(callId)) return false;
+    missedPushSent.add(callId);
+    if (missedPushSent.size > 500) {
+      const first = missedPushSent.values().next().value;
+      if (first) missedPushSent.delete(first);
+    }
+    return true;
+  };
   const callInitLimit = createRateLimiter({
     keyPrefix: "call_init",
     max: 12,
@@ -189,7 +199,7 @@ export function createCallsRouter(
                     byUserId: call.initiatorUserId,
                   });
                 }
-                if (pushNotifier && missedCall.peerUserId) {
+                if (pushNotifier && missedCall.peerUserId && claimMissedPush(missedCall.id)) {
                   const callerName =
                     recipientCall.peerDisplayName?.trim() ||
                     (recipientCall.peerUsername?.trim() ? `@${recipientCall.peerUsername.trim()}` : "") ||
@@ -274,7 +284,12 @@ export function createCallsRouter(
               nextState === "MISSED" ||
               (nextState === "ENDED" && !call.connectedAt && req.auth!.userId === call.initiatorUserId);
             const otherParticipants = notify.filter((uid) => uid !== req.auth!.userId);
-            if (isMissedPush && call.peerUserId && call.peerUserId !== req.auth!.userId) {
+            if (
+              isMissedPush &&
+              call.peerUserId &&
+              call.peerUserId !== req.auth!.userId &&
+              claimMissedPush(call.id)
+            ) {
               const peerCall =
                 (await callsStore.getCall(call.id, call.peerUserId).catch(() => null)) ?? call;
               const callerName =
